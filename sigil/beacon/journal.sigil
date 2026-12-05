@@ -103,15 +103,35 @@ pub struct Journal {
   stored_records: List<Record>,
   delivery_records: List<Record>,
   max_records: Int,
+  revocation_reserve: Int,
 }
 
 pub fn max_journal_records() -> Int
-  intent "ジャーナルの最大保持件数を返す"
+  intent "ジャーナルの通常最大保持件数を返す"
   requires none
   ensures none
   effects none
 {
   return 10000;
+}
+
+pub fn max_revocation_reserve() -> Int
+  intent "緊急失効と失効配送の再試行に保護する予備件数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return 2000;
+}
+
+fn is_revocation_op(op: &String) -> Bool
+  intent "緊急失効または失効配送の記録か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let name = op.clone();
+  return name == "revoke" || name == "attempt-revocation" || name == "sent-revocation";
 }
 
 fn is_delivery_op(op: &String) -> Bool
@@ -165,6 +185,8 @@ pub fn read_journal_bounded(path: Path, limit: Int) -> Result<Journal, String>
   ensures none
   effects fs.read
 {
+  let reserve = max_revocation_reserve();
+  let hard_limit = limit + reserve;
   let mut records = List.new();
   let mut deliveries = List.new();
   let mut reading = true;
@@ -172,7 +194,7 @@ pub fn read_journal_bounded(path: Path, limit: Int) -> Result<Journal, String>
     let next = entry_path(&path, records.len());
     match fs.read_bytes(&next, 1048576) {
       Ok(bytes) => {
-        if records.len() >= limit {
+        if records.len() >= hard_limit {
           return Err("journal record limit exceeded");
         }
         let item = decode(&bytes)?;
@@ -200,7 +222,7 @@ pub fn read_journal_bounded(path: Path, limit: Int) -> Result<Journal, String>
       }
     }
   }
-  return Ok(Journal { path: path, stored_records: records, delivery_records: deliveries, max_records: limit });
+  return Ok(Journal { path: path, stored_records: records, delivery_records: deliveries, max_records: limit, revocation_reserve: reserve });
 }
 
 pub fn read_journal(path: Path) -> Result<Journal, String>
@@ -258,8 +280,15 @@ impl Journal {
     ensures none
     effects fs
   {
-    if self.stored_records.len() >= self.max_records {
-      return Err("journal record limit exceeded");
+    let op = entry.op();
+    if is_revocation_op(&op) {
+      if self.stored_records.len() >= self.max_records + self.revocation_reserve {
+        return Err("journal revocation reserve exceeded");
+      }
+    } else {
+      if self.stored_records.len() >= self.max_records {
+        return Err("journal record limit exceeded");
+      }
     }
     let mut fields = List.new();
     fields.push(entry.op());

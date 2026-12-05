@@ -546,23 +546,23 @@ fn revoked(store: &Store, id: &String) -> Bool
   return false;
 }
 
-fn record_revocation(store: &mut Store, id: &String) -> Bool
-  intent "上限の範囲内で到着順にかかわらず失効済み ID を保存する"
+fn record_revocation(store: &mut Store, id: &String) -> Result<Bool, JsonError>
+  intent "上限の範囲内で到着順にかかわらず失効済み ID を保存し、容量枯渇を明示的なエラーで返す"
   requires none
   ensures none
   effects none
 {
   if revoked(&store, &id) {
-    return false;
+    return Ok(false);
   }
   if store.revoked_ids.len() >= store.max_revoked {
-    return false;
+    return Err(JsonError.TooLarge);
   }
   store.revoked_ids.push(id.clone());
-  return true;
+  return Ok(true);
 }
 
-pub fn revoke(store: &mut Store, event: &Revocation) -> Bool
+pub fn revoke(store: &mut Store, event: &Revocation) -> Result<Bool, JsonError>
   intent "有効期限や通知時刻を待たずに指標を失効させる"
   requires none
   ensures none
@@ -622,7 +622,7 @@ pub fn merge(store: &mut Store, item: Indicator) -> Result<Bool, JsonError>
   effects none
 {
   if item.status == "revoked" {
-    return Ok(record_revocation(&mut store, &item.id));
+    return record_revocation(&mut store, &item.id);
   }
   if revoked(&store, &item.id) {
     return Ok(false);
@@ -1114,17 +1114,24 @@ pub fn expire(verifier: &mut Verifier, id: &String, actor: &String, lower: &Utc)
   return false;
 }
 
-pub fn revoke_verified(verifier: &mut Verifier, event: &Revocation, actor: &String) -> Bool
-  intent "未着の指標も含め直ちに失効を記録し再登録による復活を防ぐ"
+pub fn revoke_verified(verifier: &mut Verifier, event: &Revocation, actor: &String) -> Result<Bool, JsonError>
+  intent "未着の指標も含め直ちに失効を記録し再登録による復活を防ぎ、容量枯渇をエラーで返す"
   requires none
   ensures none
   effects none
 {
-  if revoke(&mut verifier.candidates, &event) {
-    let status = append_audit(&mut verifier, &event.id, &actor, &event.revoked_at, "revoked", AuditReason.Revoked);
-    return status == "revoked";
+  match revoke(&mut verifier.candidates, &event) {
+    Ok(true) => {
+      let status = append_audit(&mut verifier, &event.id, &actor, &event.revoked_at, "revoked", AuditReason.Revoked);
+      return Ok(status == "revoked");
+    }
+    Ok(false) => {
+      return Ok(false);
+    }
+    Err(err) => {
+      return Err(err);
+    }
   }
-  return false;
 }
 
 pub fn distribution_fields(verifier: &Verifier, id: &String, lower: &Utc, upper: &Utc) -> Option<(String, String, String)>
@@ -1182,7 +1189,7 @@ pub fn summarize(verifier: &Verifier, lower: &Utc, upper: &Utc) -> Summary
 }
 
 pub fn prune_expired_candidates(verifier: &mut Verifier, lower: &Utc) -> Int
-  intent "誤差区間の下端で期限切れまたは失効済みの候補を保持領域から回収する"
+  intent "誤差区間の下端で期限切れ・失効済み・終端状態の候補を保持領域から回収する"
   requires none
   ensures none
   effects none
@@ -1195,7 +1202,7 @@ pub fn prune_expired_candidates(verifier: &mut Verifier, lower: &Utc) -> Int
     match verifier.candidates.indicators.get(i) {
       Some(item) => {
         let current_status = verifier.candidate_states.get(i).map(|s| s.clone()).unwrap_or("");
-        if !utc_before(&lower, &item.expires) || revoked(&verifier.candidates, &item.id) {
+        if !utc_before(&lower, &item.expires) || revoked(&verifier.candidates, &item.id) || current_status == "expired" || current_status == "rejected" {
           removed = removed + 1;
         } else {
           kept_items.push(item.clone());

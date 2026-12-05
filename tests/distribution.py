@@ -446,6 +446,65 @@ class DistributionTest(unittest.TestCase):
         })
         self.invoke("revoke", long_reason, expected=1)
 
+    def test_stage5_journal_revocation_reserve_when_full(self):
+        self.write("subscribers", ["sigil-aegis-waf"])
+        # Initialize journal with policy (entry 0), then fill to 10000 records.
+        self.assertIn("candidate", self.beacon("ingest", self.indicator("active-1")))
+        self.assertIn("verified", self.beacon("verify", "active-1"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+
+        state_dir = Path(self.environment["BEACON_STATE"])
+        existing = sorted(p.name for p in state_dir.iterdir() if p.name.isdigit())
+        filler = json.dumps(
+            ["reject-seer", "", "tester", "2026-12-05T10:00:02Z", "2026-12-05T10:00:02Z", ""]
+        )
+        for idx in range(len(existing), 10000):
+            (state_dir / f"{idx:019d}").write_text(filler, encoding="utf-8")
+
+        # Normal ingest must be rejected once the 10000-record normal limit is reached.
+        res_ingest = self.invoke("ingest", self.indicator("blocked-by-limit"), expected=1)
+        self.assertIn("journal record limit exceeded", res_ingest.stderr)
+
+        # Emergency revocation and its delivery records must still succeed via the protected reserve.
+        self.assertIn("revoked", self.revoke("active-1", reason="emergency revoke at full journal"))
+        self.assertEqual(self.queue.jobs["sigil-aegis-waf"][-1]["type"], "revocation")
+        self.assertEqual(self.queue.jobs["sigil-aegis-waf"][-1]["payload"]["indicator_id"], "active-1")
+
+        # Replay of the journal including reserve entries must succeed.
+        status_out = json.loads(self.beacon("status"))
+        self.assertEqual(status_out["active_indicators"], 0)
+        self.assertEqual(status_out["revoked_indicators"], 1)
+
+    def test_stage5_cli_lifecycle_pruning_preserves_replay(self):
+        self.write("subscribers", ["sigil-aegis-waf"])
+        # Ingest, verify, and publish an indicator that expires at 11:00:00Z.
+        self.assertIn("candidate", self.beacon("ingest", self.indicator("exp-1")))
+        self.assertIn("verified", self.beacon("verify", "exp-1"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+
+        # Advance time past expiry and ingest a new indicator; pruning runs during ingest and replay.
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T11:05:00Z"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T11:05:01Z"
+        fresh = json.loads(Path(self.indicator("fresh-2")).read_text(encoding="utf-8"))
+        fresh["created_at"] = "2026-12-05T11:00:00Z"
+        fresh["expires_at"] = "2026-12-05T12:00:00Z"
+        fresh_path = self.write("fresh-2", fresh)
+        self.assertIn("candidate", self.beacon("ingest", fresh_path))
+        self.assertIn("verified", self.beacon("verify", "fresh-2"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T11:05:02Z"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T11:05:02Z"
+        self.beacon("publish")
+
+        status_out = json.loads(self.beacon("status"))
+        self.assertEqual(status_out["active_indicators"], 1)
+        metrics_map = {
+            json.loads(line)["name"]: json.loads(line)["value"]
+            for line in self.beacon("metrics").splitlines()
+        }
+        self.assertEqual(metrics_map["beacon_indicators_ingested_total"], 2)
+
 
 if __name__ == "__main__":
     BEACON = str(Path(sys.argv.pop(1)).resolve())

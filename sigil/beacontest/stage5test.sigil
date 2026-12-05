@@ -376,12 +376,21 @@ fn test_store_bounds_and_pruning(safelist: &Safelist, sources: &Sources) -> Resu
     return Err(310);
   }
 
-  // revoked_ids も上限 2 件で有界
+  // revoked_ids も上限 2 件で有界（重複失効は Ok(false)、容量枯渇は Err(TooLarge) で区別）
   let r1 = parse_revocation(&"{\"indicator_id\":\"r1\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"fp\"}".as_bytes()).map_err(|e| 311)?;
   let r2 = parse_revocation(&"{\"indicator_id\":\"r2\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"fp\"}".as_bytes()).map_err(|e| 312)?;
   let r3 = parse_revocation(&"{\"indicator_id\":\"r3\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"fp\"}".as_bytes()).map_err(|e| 313)?;
-  if !revoke(&mut store, &r1) || !revoke(&mut store, &r2) || revoke(&mut store, &r3) {
+  if !revoke(&mut store, &r1).map_err(|e| 314)? || !revoke(&mut store, &r2).map_err(|e| 314)? {
     return Err(314);
+  }
+  if revoke(&mut store, &r1).map_err(|e| 314)? {
+    return Err(314);
+  }
+  match revoke(&mut store, &r3) {
+    Err(JsonError.TooLarge) => {}
+    _ => {
+      return Err(314);
+    }
   }
   if store_revoked_count(&store) != 2 {
     return Err(315);
