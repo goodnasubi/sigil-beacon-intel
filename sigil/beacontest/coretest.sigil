@@ -229,11 +229,11 @@ fn lifecycle(safelist: &Safelist, sources: &Sources) -> Result<Int, Int>
     return Err(312);
   }
   let rev = parse_revocation(&"{\"indicator_id\":\"sample_1\",\"revoked_at\":\"2026-12-05T01:00:00Z\",\"reason\":\"false positive\"}".as_bytes()).map_err(|e| 313)?;
-  if !revoke(&mut store, &rev) || revoke(&mut store, &rev) || current(&store, &id, &lower, &lower) {
+  if !revoke(&mut store, &rev).map_err(|e| 314)? || revoke(&mut store, &rev).map_err(|e| 314)? || current(&store, &id, &lower, &lower) {
     return Err(314);
   }
   let mut reordered = new_store();
-  if !revoke(&mut reordered, &rev) {
+  if !revoke(&mut reordered, &rev).map_err(|e| 315)? {
     return Err(315);
   }
   let late = parse_indicator(&good, &safelist, &sources).map_err(|e| 316)?;

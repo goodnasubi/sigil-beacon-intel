@@ -5,6 +5,7 @@
 ## ドキュメント
 
 - [概念と設計方針](docs/concept.md)
+- [第5段 公開前検証（G2）と G3 提示項目](docs/stage5-g3-checklist.md)
 
 ## 第1段の核
 

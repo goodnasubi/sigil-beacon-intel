@@ -14,6 +14,7 @@ use beacon.core.new_verifier;
 use beacon.core.parse_revocation;
 use beacon.core.parse_safelist;
 use beacon.core.parse_sources;
+use beacon.core.prune_expired_candidates;
 use beacon.core.reject_submission;
 use beacon.core.revoke_verified;
 use beacon.core.summarize;
@@ -86,6 +87,7 @@ fn apply(verifier: &mut Verifier, entry: &Record) -> Result<String, String>
   let actor = entry.actor();
   let data = entry.data();
   if op == "ingest" {
+    prune_expired_candidates(&mut verifier, &lower);
     return Ok(admit(&mut verifier, &data.as_bytes(), &actor, &upper));
   }
   if op == "reject-seer" {
@@ -100,15 +102,24 @@ fn apply(verifier: &mut Verifier, entry: &Record) -> Result<String, String>
   }
   if op == "revoke" {
     let revocation = parse_revocation(&data.as_bytes()).map_err(|e| "invalid revocation")?;
-    if revoke_verified(&mut verifier, &revocation, &actor) {
-      return Ok("revoked");
+    match revoke_verified(&mut verifier, &revocation, &actor) {
+      Ok(true) => {
+        prune_expired_candidates(&mut verifier, &lower);
+        return Ok("revoked");
+      }
+      Ok(false) => {
+        return Ok("already revoked");
+      }
+      Err(_) => {
+        return Err("revocation capacity exceeded");
+      }
     }
-    return Ok("already revoked");
   }
   if op == "distributed" && mark_distributed(&mut verifier, &id, &actor, &lower, &upper) {
     return Ok("distributed");
   }
   if op == "expired" && expire(&mut verifier, &id, &actor, &lower) {
+    prune_expired_candidates(&mut verifier, &lower);
     return Ok("expired");
   }
   return Err("invalid journal transition");
@@ -254,12 +265,13 @@ fn publish(config: &Run, journal: &mut Journal, verifier: &mut Verifier, revoke_
   effects clock, console, fs, net.client, task.spawn, task.suspend
 {
   let entries = journal.records();
+  let deliveries = journal.deliveries();
   let mut complete = true;
   let mut i = 0;
   while i < entries.len() {
     let entry = entries.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
     if entry.op() == "revoke" && (revoke_id.clone() == "" || entry.id() == revoke_id.clone()) {
-      let mut destinations = recipients(&config, &entries, &entry.id(), true);
+      let mut destinations = recipients(&config, &deliveries, &entry.id(), true);
       let audience = entry.audience();
       let mut j = 0;
       while j < audience.len() {
@@ -293,13 +305,14 @@ fn publish(config: &Run, journal: &mut Journal, verifier: &mut Verifier, revoke_
       let distributed = operation(&config, "distributed", id.clone(), "");
       let (lower, upper) = bounds(&distributed)?;
       if expire(&mut verifier, &id, &config.actor, &lower) {
+        prune_expired_candidates(&mut verifier, &lower);
         journal.append(operation(&config, "expired", id.clone(), ""))?;
         event(&config.upper, &"expired");
       }
       match distribution_fields(&verifier, &id, &lower, &upper) {
         Some(updates) => {
           let kind = field(&entry.data(), &"kind").ok_or("missing indicator kind")?;
-          let candidates = recipients(&config, &entries, &id, false);
+          let candidates = recipients(&config, &deliveries, &id, false);
           let mut destinations = List.new();
           let mut j = 0;
           while j < candidates.len() {
@@ -374,36 +387,20 @@ fn config(op: &String) -> Result<Run, String>
   return Ok(Run { actor: actor, lower: lower, upper: upper, host: host, port: port, subscribers: components, started: started });
 }
 
-fn last_delivery(entries: &List<Record>) -> Option<String>
-  intent "確認済み指標投入の UTC 時刻の最大値を探す"
+fn update_last_delivery(current: &Option<(String, Utc)>, text: &String) -> Option<(String, Utc)>
+  intent "確認済み指標投入の UTC 時刻の最大値を更新する"
   requires none
   ensures none
   effects none
 {
-  let mut latest = "";
-  let mut i = 0;
-  while i < entries.len() {
-    let entry = entries.get(i)?;
-    if entry.op() == "sent-indicator" {
-      let text = entry.upper();
-      let at = parse_utc(&text)?;
-      match parse_utc(&latest) {
-        Some(previous) => {
-          if utc_before(&previous, &at) {
-            latest = text.clone();
-          }
-        }
-        None => {
-          latest = text.clone();
-        }
-      }
-    }
-    i = i + 1;
-  }
-  if latest == "" {
-    return None;
-  }
-  return Some(latest);
+  let at = parse_utc(&text)?;
+  return match current {
+    Some((prev_text, previous)) => match utc_before(&previous, &at) {
+      true => Some((text.clone(), at)),
+      false => Some((prev_text.clone(), previous.clone())),
+    },
+    None => Some((text.clone(), at)),
+  };
 }
 
 fn run(op: &String, argument: &String, evidence_path: &String) -> Result<Bool, String>
@@ -444,18 +441,28 @@ fn run(op: &String, argument: &String, evidence_path: &String) -> Result<Bool, S
   let safelist = parse_safelist(&seed.lower().as_bytes()).map_err(|e| "invalid safelist")?;
   let sources = parse_sources(&seed.upper().as_bytes()).map_err(|e| "invalid source allowlist")?;
   let mut verifier = new_verifier(safelist, sources);
+  let mut last_distributed = None;
   let mut i = 1;
   while i < initial.len() {
     let entry = initial.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
-    if lifecycle(&entry.op()) {
+    let entry_op = entry.op();
+    if lifecycle(&entry_op) {
       apply(&mut verifier, &entry)?;
+    } else {
+      if entry_op == "sent-indicator" {
+        last_distributed = update_last_delivery(&last_distributed, &entry.upper());
+      }
     }
     i = i + 1;
   }
   if read_only {
     let total = summarize(&verifier, &lower, &upper);
     if op.clone() == "status" {
-      status(&total, last_delivery(&initial));
+      let last_text = match last_distributed {
+        Some((text, _)) => Some(text),
+        None => None,
+      };
+      status(&total, last_text);
     } else {
       metrics(&settings.upper, &total);
     }

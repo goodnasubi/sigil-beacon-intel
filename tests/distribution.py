@@ -388,6 +388,160 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(snapshot()["active_indicators"], 0)
         self.assertEqual(snapshot()["last_distributed_at"], "2026-12-05T10:00:05Z")
 
+    def test_stage5_false_positive_revocation_all_components(self):
+        components = ["sigil-aegis-waf", "sigil-shield-tls", "sigil-atlas-dns", "sigix"]
+        self.write("subscribers", components)
+        candidate = json.loads(Path(self.indicator("fp-ip")).read_text(encoding="utf-8"))
+        candidate.update({"kind": "ip", "value": "203.0.113.99", "confidence": "medium", "action_hint": "rate_limit"})
+        path = self.write("fp-ip", candidate)
+        self.assertIn("candidate", self.beacon("ingest", path))
+        self.assertIn("verified", self.beacon("verify", "fp-ip"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+
+        receivers = {}
+        for comp in components:
+            r = Receiver()
+            receivers[comp] = r
+            for msg in self.queue.jobs[comp]:
+                r.receive(msg)
+            self.assertIn("fp-ip", r.active)
+
+        # False-positive revocation must reach every subscribed component and clear active state.
+        self.assertIn("revoked", self.revoke("fp-ip", reason="confirmed false positive"))
+        for comp, r in receivers.items():
+            events = self.queue.jobs[comp]
+            self.assertEqual(events[-1]["type"], "revocation")
+            r.receive(events[-1])
+            r.receive(events[0])  # Replayed indicator must not resurrect.
+            self.assertEqual(r.active, {})
+
+        status_out = json.loads(self.beacon("status"))
+        self.assertEqual(status_out["active_indicators"], 0)
+        self.assertEqual(status_out["revoked_indicators"], 1)
+        metrics_map = {
+            json.loads(line)["name"]: json.loads(line)["value"]
+            for line in self.beacon("metrics").splitlines()
+        }
+        self.assertEqual(metrics_map["beacon_active_indicators"], 0)
+        self.assertEqual(metrics_map["beacon_indicators_revoked_total"], 1)
+
+    def test_stage5_oversized_and_malformed_cli_inputs(self):
+        huge_ind = self.root / "huge_ind.json"
+        huge_ind.write_text(" " * 16385, encoding="utf-8")
+        self.invoke("ingest", str(huge_ind), expected=1)
+
+        bad_json = self.root / "bad.json"
+        bad_json.write_text("{not-json", encoding="utf-8")
+        self.invoke("ingest", str(bad_json), expected=1)
+
+        huge_rev = self.root / "huge_rev.json"
+        huge_rev.write_text(" " * 16385, encoding="utf-8")
+        self.invoke("revoke", str(huge_rev), expected=1)
+
+        long_reason = self.write("long_reason", {
+            "indicator_id": "x1",
+            "revoked_at": "2026-12-05T10:00:02Z",
+            "reason": "a" * 513,
+        })
+        self.invoke("revoke", long_reason, expected=1)
+
+    def test_stage5_journal_revocation_reserve_when_full(self):
+        self.write("subscribers", ["sigil-aegis-waf"])
+        # Initialize journal with policy (entry 0), then fill to 10000 records.
+        self.assertIn("candidate", self.beacon("ingest", self.indicator("active-1")))
+        self.assertIn("verified", self.beacon("verify", "active-1"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+
+        state_dir = Path(self.environment["BEACON_STATE"])
+        existing = sorted(p.name for p in state_dir.iterdir() if p.name.isdigit())
+        filler = json.dumps(
+            ["reject-seer", "", "tester", "2026-12-05T10:00:02Z", "2026-12-05T10:00:02Z", ""]
+        )
+        for idx in range(len(existing), 10000):
+            (state_dir / f"{idx:019d}").write_text(filler, encoding="utf-8")
+
+        # Normal ingest must be rejected once the 10000-record normal limit is reached.
+        res_ingest = self.invoke("ingest", self.indicator("blocked-by-limit"), expected=1)
+        self.assertIn("journal record limit exceeded", res_ingest.stderr)
+
+        # Emergency revocation and its delivery records must still succeed via the protected reserve.
+        self.assertIn("revoked", self.revoke("active-1", reason="emergency revoke at full journal"))
+        self.assertEqual(self.queue.jobs["sigil-aegis-waf"][-1]["type"], "revocation")
+        self.assertEqual(self.queue.jobs["sigil-aegis-waf"][-1]["payload"]["indicator_id"], "active-1")
+
+        # Replay of the journal including reserve entries must succeed.
+        status_out = json.loads(self.beacon("status"))
+        self.assertEqual(status_out["active_indicators"], 0)
+        self.assertEqual(status_out["revoked_indicators"], 1)
+
+    def test_stage5_cli_lifecycle_pruning_preserves_replay(self):
+        self.write("subscribers", ["sigil-aegis-waf"])
+        # Ingest, verify, and publish an indicator that expires at 11:00:00Z.
+        self.assertIn("candidate", self.beacon("ingest", self.indicator("exp-1")))
+        self.assertIn("verified", self.beacon("verify", "exp-1"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+
+        # Advance time past expiry and ingest a new indicator; pruning runs during ingest and replay.
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T11:05:00Z"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T11:05:01Z"
+        fresh = json.loads(Path(self.indicator("fresh-2")).read_text(encoding="utf-8"))
+        fresh["created_at"] = "2026-12-05T11:00:00Z"
+        fresh["expires_at"] = "2026-12-05T12:00:00Z"
+        fresh_path = self.write("fresh-2", fresh)
+        self.assertIn("candidate", self.beacon("ingest", fresh_path))
+        self.assertIn("verified", self.beacon("verify", "fresh-2"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T11:05:02Z"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T11:05:02Z"
+        self.beacon("publish")
+
+        status_out = json.loads(self.beacon("status"))
+        self.assertEqual(status_out["active_indicators"], 1)
+        metrics_map = {
+            json.loads(line)["name"]: json.loads(line)["value"]
+            for line in self.beacon("metrics").splitlines()
+        }
+        self.assertEqual(metrics_map["beacon_indicators_ingested_total"], 2)
+
+    def test_stage5_rejected_candidate_id_reuse_blocked_after_prune(self):
+        self.write("subscribers", ["sigil-aegis-waf", "sigil-shield-tls"])
+        # Ingest a high/block host candidate and verify with mismatched evidence so it is rejected.
+        host_ind = json.loads(Path(self.indicator("reuse-1")).read_text(encoding="utf-8"))
+        host_ind["kind"] = "host"
+        host_ind["value"] = "bad.example"
+        host_ind["confidence"] = "high"
+        host_ind["action_hint"] = "block"
+        host_path = self.write("reuse-1-host", host_ind)
+        self.assertIn("candidate", self.beacon("ingest", host_path))
+        bad_evidence = self.write("bad-evidence", {
+            "indicator_id": "other-id",
+            "kind": "host",
+            "value": "other.example",
+            "observations": [],
+            "cases": [],
+        })
+        res_verify = self.invoke("verify", "reuse-1", bad_evidence, expected=1)
+        self.assertIn("rejected", res_verify.stdout)
+
+        # Reusing the same ID with an IP payload must be rejected even after ingest pruning.
+        ip_ind = json.loads(Path(self.indicator("reuse-1")).read_text(encoding="utf-8"))
+        ip_ind["kind"] = "ip"
+        ip_ind["value"] = "198.51.100.77"
+        ip_ind["confidence"] = "low"
+        ip_ind["action_hint"] = "observe"
+        ip_path = self.write("reuse-1-ip", ip_ind)
+        res_reuse = self.invoke("ingest", ip_path, expected=1)
+        self.assertIn("rejected", res_reuse.stdout)
+
+        # Verification must fail and publish must not deliver any mixed envelope.
+        self.invoke("verify", "reuse-1", expected=1)
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+        self.assertEqual(self.queue.jobs.get("sigil-aegis-waf", []), [])
+        self.assertEqual(self.queue.jobs.get("sigil-shield-tls", []), [])
+
 
 if __name__ == "__main__":
     BEACON = str(Path(sys.argv.pop(1)).resolve())

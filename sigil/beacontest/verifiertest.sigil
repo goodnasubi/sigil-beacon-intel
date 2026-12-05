@@ -108,7 +108,7 @@ fn cases() -> Result<Int, Int>
     return Err(24);
   }
   let revoked = parse_revocation(&"{\"indicator_id\":\"proven\",\"revoked_at\":\"2026-12-05T00:00:00Z\",\"reason\":\"test\"}".as_bytes()).map_err(|e| 25)?;
-  if !revoke_verified(&mut verifier, &revoked, &actor) || revoke_verified(&mut verifier, &revoked, &actor) || admit(&mut verifier, &proven, &actor, &now) != "revoked" || mark_distributed(&mut verifier, &"proven", &actor, &now, &now) {
+  if !revoke_verified(&mut verifier, &revoked, &actor).map_err(|e| 26)? || revoke_verified(&mut verifier, &revoked, &actor).map_err(|e| 26)? || admit(&mut verifier, &proven, &actor, &now) != "revoked" || mark_distributed(&mut verifier, &"proven", &actor, &now, &now) {
     return Err(26);
   }
   let wrong = sample(&"wrong", &"host", &"other.example", &"block", &"candidate");
