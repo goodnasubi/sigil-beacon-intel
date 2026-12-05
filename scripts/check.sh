@@ -41,7 +41,7 @@ expect_zero() {
 }
 
 if [[ $# == 0 ]]; then
-  set -- coretest verifiertest
+  set -- coretest verifiertest stage5test
 fi
 for name in "$@"; do
   test_module="beacontest/$name.sigil"

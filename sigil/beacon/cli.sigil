@@ -254,12 +254,13 @@ fn publish(config: &Run, journal: &mut Journal, verifier: &mut Verifier, revoke_
   effects clock, console, fs, net.client, task.spawn, task.suspend
 {
   let entries = journal.records();
+  let deliveries = journal.deliveries();
   let mut complete = true;
   let mut i = 0;
   while i < entries.len() {
     let entry = entries.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
     if entry.op() == "revoke" && (revoke_id.clone() == "" || entry.id() == revoke_id.clone()) {
-      let mut destinations = recipients(&config, &entries, &entry.id(), true);
+      let mut destinations = recipients(&config, &deliveries, &entry.id(), true);
       let audience = entry.audience();
       let mut j = 0;
       while j < audience.len() {
@@ -299,7 +300,7 @@ fn publish(config: &Run, journal: &mut Journal, verifier: &mut Verifier, revoke_
       match distribution_fields(&verifier, &id, &lower, &upper) {
         Some(updates) => {
           let kind = field(&entry.data(), &"kind").ok_or("missing indicator kind")?;
-          let candidates = recipients(&config, &entries, &id, false);
+          let candidates = recipients(&config, &deliveries, &id, false);
           let mut destinations = List.new();
           let mut j = 0;
           while j < candidates.len() {
@@ -374,36 +375,20 @@ fn config(op: &String) -> Result<Run, String>
   return Ok(Run { actor: actor, lower: lower, upper: upper, host: host, port: port, subscribers: components, started: started });
 }
 
-fn last_delivery(entries: &List<Record>) -> Option<String>
-  intent "確認済み指標投入の UTC 時刻の最大値を探す"
+fn update_last_delivery(current: &Option<(String, Utc)>, text: &String) -> Option<(String, Utc)>
+  intent "確認済み指標投入の UTC 時刻の最大値を更新する"
   requires none
   ensures none
   effects none
 {
-  let mut latest = "";
-  let mut i = 0;
-  while i < entries.len() {
-    let entry = entries.get(i)?;
-    if entry.op() == "sent-indicator" {
-      let text = entry.upper();
-      let at = parse_utc(&text)?;
-      match parse_utc(&latest) {
-        Some(previous) => {
-          if utc_before(&previous, &at) {
-            latest = text.clone();
-          }
-        }
-        None => {
-          latest = text.clone();
-        }
-      }
-    }
-    i = i + 1;
-  }
-  if latest == "" {
-    return None;
-  }
-  return Some(latest);
+  let at = parse_utc(&text)?;
+  return match current {
+    Some((prev_text, previous)) => match utc_before(&previous, &at) {
+      true => Some((text.clone(), at)),
+      false => Some((prev_text.clone(), previous.clone())),
+    },
+    None => Some((text.clone(), at)),
+  };
 }
 
 fn run(op: &String, argument: &String, evidence_path: &String) -> Result<Bool, String>
@@ -444,18 +429,28 @@ fn run(op: &String, argument: &String, evidence_path: &String) -> Result<Bool, S
   let safelist = parse_safelist(&seed.lower().as_bytes()).map_err(|e| "invalid safelist")?;
   let sources = parse_sources(&seed.upper().as_bytes()).map_err(|e| "invalid source allowlist")?;
   let mut verifier = new_verifier(safelist, sources);
+  let mut last_distributed = None;
   let mut i = 1;
   while i < initial.len() {
     let entry = initial.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
-    if lifecycle(&entry.op()) {
+    let entry_op = entry.op();
+    if lifecycle(&entry_op) {
       apply(&mut verifier, &entry)?;
+    } else {
+      if entry_op == "sent-indicator" {
+        last_distributed = update_last_delivery(&last_distributed, &entry.upper());
+      }
     }
     i = i + 1;
   }
   if read_only {
     let total = summarize(&verifier, &lower, &upper);
     if op.clone() == "status" {
-      status(&total, last_delivery(&initial));
+      let last_text = match last_distributed {
+        Some((text, _)) => Some(text),
+        None => None,
+      };
+      status(&total, last_text);
     } else {
       metrics(&settings.upper, &total);
     }

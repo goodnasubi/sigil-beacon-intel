@@ -388,6 +388,64 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(snapshot()["active_indicators"], 0)
         self.assertEqual(snapshot()["last_distributed_at"], "2026-12-05T10:00:05Z")
 
+    def test_stage5_false_positive_revocation_all_components(self):
+        components = ["sigil-aegis-waf", "sigil-shield-tls", "sigil-atlas-dns", "sigix"]
+        self.write("subscribers", components)
+        candidate = json.loads(Path(self.indicator("fp-ip")).read_text(encoding="utf-8"))
+        candidate.update({"kind": "ip", "value": "203.0.113.99", "confidence": "medium", "action_hint": "rate_limit"})
+        path = self.write("fp-ip", candidate)
+        self.assertIn("candidate", self.beacon("ingest", path))
+        self.assertIn("verified", self.beacon("verify", "fp-ip"))
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+
+        receivers = {}
+        for comp in components:
+            r = Receiver()
+            receivers[comp] = r
+            for msg in self.queue.jobs[comp]:
+                r.receive(msg)
+            self.assertIn("fp-ip", r.active)
+
+        # False-positive revocation must reach every subscribed component and clear active state.
+        self.assertIn("revoked", self.revoke("fp-ip", reason="confirmed false positive"))
+        for comp, r in receivers.items():
+            events = self.queue.jobs[comp]
+            self.assertEqual(events[-1]["type"], "revocation")
+            r.receive(events[-1])
+            r.receive(events[0])  # Replayed indicator must not resurrect.
+            self.assertEqual(r.active, {})
+
+        status_out = json.loads(self.beacon("status"))
+        self.assertEqual(status_out["active_indicators"], 0)
+        self.assertEqual(status_out["revoked_indicators"], 1)
+        metrics_map = {
+            json.loads(line)["name"]: json.loads(line)["value"]
+            for line in self.beacon("metrics").splitlines()
+        }
+        self.assertEqual(metrics_map["beacon_active_indicators"], 0)
+        self.assertEqual(metrics_map["beacon_indicators_revoked_total"], 1)
+
+    def test_stage5_oversized_and_malformed_cli_inputs(self):
+        huge_ind = self.root / "huge_ind.json"
+        huge_ind.write_text(" " * 16385, encoding="utf-8")
+        self.invoke("ingest", str(huge_ind), expected=1)
+
+        bad_json = self.root / "bad.json"
+        bad_json.write_text("{not-json", encoding="utf-8")
+        self.invoke("ingest", str(bad_json), expected=1)
+
+        huge_rev = self.root / "huge_rev.json"
+        huge_rev.write_text(" " * 16385, encoding="utf-8")
+        self.invoke("revoke", str(huge_rev), expected=1)
+
+        long_reason = self.write("long_reason", {
+            "indicator_id": "x1",
+            "revoked_at": "2026-12-05T10:00:02Z",
+            "reason": "a" * 513,
+        })
+        self.invoke("revoke", long_reason, expected=1)
+
 
 if __name__ == "__main__":
     BEACON = str(Path(sys.argv.pop(1)).resolve())

@@ -1,0 +1,449 @@
+// ADR 0078 決定 7 段 5: 保護表の抜け道点検・巨大/壊れた入力上限・保持量有界化の試験。
+// 成功は 0、失敗は最初に失敗した試験番号。
+
+module beacontest.stage5test
+  targets server
+  trust none
+
+use beacon.core.Indicator;
+use beacon.core.Safelist;
+use beacon.core.Sources;
+use beacon.core.admit;
+use beacon.core.mark_distributed;
+use beacon.core.merge;
+use beacon.core.new_store_with_limits;
+use beacon.core.new_verifier;
+use beacon.core.parse_batch;
+use beacon.core.parse_indicator;
+use beacon.core.parse_revocation;
+use beacon.core.parse_safelist;
+use beacon.core.parse_sources;
+use beacon.core.prune_expired;
+use beacon.core.prune_expired_candidates;
+use beacon.core.revoke;
+use beacon.core.store_indicator_count;
+use beacon.core.store_revoked_count;
+use beacon.core.summarize;
+use beacon.core.verify;
+use beacon.jsonutil.JsonError;
+use beacon.utc.parse_utc;
+
+fn error_code(err: &JsonError) -> Int
+  intent "エラー種別を比較できる番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match err {
+    JsonError.TooLarge => 1,
+    JsonError.BadJson => 2,
+    JsonError.BadVersion => 3,
+    JsonError.BadSchema => 4,
+    JsonError.BadValue => 5,
+    JsonError.InvalidTime => 6,
+    JsonError.ExcessiveCidr => 7,
+    JsonError.DisallowedSource => 8,
+    JsonError.Protected => 9,
+    JsonError.InvalidConfidence => 10,
+    JsonError.InvalidTtl => 11,
+    JsonError.Conflict => 12,
+  };
+}
+
+fn expect_err(res: &Result<Indicator, JsonError>, expected: Int) -> Bool
+  intent "指標解析が指定のエラーで拒否されるか検査する"
+  requires none
+  ensures none
+  effects none
+{
+  return match res {
+    Ok(_) => false,
+    Err(e) => error_code(&e) == expected,
+  };
+}
+
+fn make_indicator(id: &String, kind: &String, value: &String, expires: &String) -> Bytes
+  intent "試験用の v1 指標 JSON を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let p1 = "{\"schema_version\":\"v1\",\"indicator_id\":\"".as_bytes().concat(&id.as_bytes());
+  let p2 = p1.concat(&"\",\"kind\":\"".as_bytes()).concat(&kind.as_bytes());
+  let p3 = p2.concat(&"\",\"value\":\"".as_bytes()).concat(&value.as_bytes());
+  let p4 = p3.concat(&"\",\"source_component\":\"sigix\",\"observed_at\":\"2026-12-05T00:00:00Z\",\"confidence\":\"low\",\"action_hint\":\"observe\",\"created_at\":\"2026-12-05T00:00:00Z\",\"expires_at\":\"".as_bytes());
+  return p4.concat(&expires.as_bytes()).concat(&"\",\"evidence_ref\":\"ev-1\",\"status\":\"candidate\"}".as_bytes());
+}
+
+fn repeat_char(ch: Int, count: Int) -> Bytes
+  intent "指定バイトを繰り返した Bytes を作る"
+  requires count >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < count {
+    out.push(ch);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn test_safelist_loopholes(safelist: &Safelist, sources: &Sources) -> Int
+  intent "IPv4/IPv6 表記揺れ・CIDR 境界・ドメイン表記揺れの抜け道を点検する"
+  requires none
+  ensures none
+  effects none
+{
+  let exp = "2026-12-05T01:00:00Z";
+  // IPv4 表記揺れ（先頭ゼロ・短縮形・空白・範囲外・不正プレフィックス）は BadValue(5)
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_z1", &"ip", &"0192.0.2.1", &exp), &safelist, &sources), 5) {
+    return 101;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_z2", &"ip", &"192.0.2.01", &exp), &safelist, &sources), 5) {
+    return 102;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_short", &"ip", &"192.0.2", &exp), &safelist, &sources), 5) {
+    return 103;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_sp1", &"ip", &" 192.0.2.1", &exp), &safelist, &sources), 5) {
+    return 104;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_sp2", &"ip", &"192.0.2.1 ", &exp), &safelist, &sources), 5) {
+    return 105;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_oob", &"ip", &"256.0.0.1", &exp), &safelist, &sources), 5) {
+    return 106;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v4_pz", &"cidr", &"192.0.2.0/024", &exp), &safelist, &sources), 5) {
+    return 107;
+  }
+
+  // IPv4-mapped IPv6 の各種表記は保護表 192.0.2.0/24 で Protected(9)
+  if !expect_err(&parse_indicator(&make_indicator(&"m1", &"ip", &"::ffff:192.0.2.1", &exp), &safelist, &sources), 9) {
+    return 108;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"m2", &"ip", &"::FFFF:192.0.2.254", &exp), &safelist, &sources), 9) {
+    return 109;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"m3", &"ip", &"0:0:0:0:0:ffff:192.0.2.1", &exp), &safelist, &sources), 9) {
+    return 110;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"m4", &"ip", &"0000:0000:0000:0000:0000:ffff:c000:0201", &exp), &safelist, &sources), 9) {
+    return 111;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"m5", &"ip", &"::ffff:c000:2ff", &exp), &safelist, &sources), 9) {
+    return 112;
+  }
+
+  // CIDR ホスト部非ゼロと境界前後アドレス
+  if !expect_err(&parse_indicator(&make_indicator(&"c_host", &"cidr", &"192.0.2.5/24", &exp), &safelist, &sources), 9) {
+    return 113;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"c_lo", &"ip", &"192.0.2.0", &exp), &safelist, &sources), 9) {
+    return 114;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"c_hi", &"ip", &"192.0.2.255", &exp), &safelist, &sources), 9) {
+    return 115;
+  }
+  if parse_indicator(&make_indicator(&"c_before", &"ip", &"192.0.1.255", &exp), &safelist, &sources).is_err() {
+    return 116;
+  }
+  if parse_indicator(&make_indicator(&"c_after", &"ip", &"192.0.3.0", &exp), &safelist, &sources).is_err() {
+    return 117;
+  }
+
+  // /0 や IPv4 空間を包含する広範な CIDR は ExcessiveCidr(7)
+  if !expect_err(&parse_indicator(&make_indicator(&"w1", &"cidr", &"0.0.0.0/0", &exp), &safelist, &sources), 7) {
+    return 118;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"w2", &"cidr", &"::/0", &exp), &safelist, &sources), 7) {
+    return 119;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"w3", &"cidr", &"::/48", &exp), &safelist, &sources), 7) {
+    return 120;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"w4", &"cidr", &"::ffff:192.0.0.0/119", &exp), &safelist, &sources), 7) {
+    return 121;
+  }
+
+  // IPv6 表記揺れ（省略形・大文字・先頭ゼロ）は保護表 2001:db8::/48 で Protected(9)
+  if !expect_err(&parse_indicator(&make_indicator(&"v6_1", &"ip", &"2001:DB8::1", &exp), &safelist, &sources), 9) {
+    return 122;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v6_2", &"ip", &"2001:0db8:0000:0000:0000:0000:0000:ffff", &exp), &safelist, &sources), 9) {
+    return 123;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v6_3", &"cidr", &"2001:db8::1/128", &exp), &safelist, &sources), 9) {
+    return 124;
+  }
+  if parse_indicator(&make_indicator(&"v6_out", &"ip", &"2001:db8:1::1", &exp), &safelist, &sources).is_err() {
+    return 125;
+  }
+
+  // IPv6 ゾーン ID・5 桁グループ・二重 :: は BadValue(5)
+  if !expect_err(&parse_indicator(&make_indicator(&"v6_zone", &"ip", &"fe80::1%eth0", &exp), &safelist, &sources), 5) {
+    return 126;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v6_5d", &"ip", &"2001:00db8::1", &exp), &safelist, &sources), 5) {
+    return 127;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"v6_dbl", &"ip", &"2001::db8::1", &exp), &safelist, &sources), 5) {
+    return 128;
+  }
+
+  // ドメイン表記揺れ（大文字・末尾ドット・IPv4 文字列の host）は Protected(9)
+  if !expect_err(&parse_indicator(&make_indicator(&"h1", &"host", &"ADMIN.EXAMPLE", &exp), &safelist, &sources), 9) {
+    return 129;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"h2", &"host", &"Admin.Example.", &exp), &safelist, &sources), 9) {
+    return 130;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"h3", &"host", &"192.0.2.1", &exp), &safelist, &sources), 9) {
+    return 131;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"h4", &"host", &"192.0.2.1.", &exp), &safelist, &sources), 9) {
+    return 132;
+  }
+  // 不正ドメイン（空白・二重ドット・先頭ハイフン）は BadValue(5)
+  if !expect_err(&parse_indicator(&make_indicator(&"h5", &"host", &" admin.example", &exp), &safelist, &sources), 5) {
+    return 133;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"h6", &"host", &"admin.example..", &exp), &safelist, &sources), 5) {
+    return 134;
+  }
+  if !expect_err(&parse_indicator(&make_indicator(&"h7", &"host", &"-admin.example", &exp), &safelist, &sources), 5) {
+    return 135;
+  }
+  return 0;
+}
+
+fn test_input_limits(safelist: &Safelist, sources: &Sources) -> Int
+  intent "巨大・壊れた入力に対するサイズ・件数上限を試験する"
+  requires none
+  ensures none
+  effects none
+{
+  let exp = "2026-12-05T01:00:00Z";
+  // 指標 16 KiB 超 -> TooLarge(1)
+  let huge_ind = repeat_char(32, 16385);
+  if !expect_err(&parse_indicator(&huge_ind, &safelist, &sources), 1) {
+    return 201;
+  }
+  // 壊れた JSON -> BadJson(2)
+  if !expect_err(&parse_indicator(&"{broken".as_bytes(), &safelist, &sources), 2) {
+    return 202;
+  }
+  // 不正タイムスタンプ -> InvalidTime(6)
+  if !expect_err(&parse_indicator(&make_indicator(&"bad_ts", &"ip", &"203.0.113.10", &"not-a-time"), &safelist, &sources), 6) {
+    return 203;
+  }
+  // バッチ 257 件 -> TooLarge(1)
+  let mut batch = List.new();
+  let sample = make_indicator(&"b1", &"ip", &"203.0.113.10", &exp);
+  let mut i = 0;
+  while i < 257 {
+    batch.push(sample.clone());
+    i = i + 1;
+  }
+  match parse_batch(&batch, &safelist, &sources) {
+    Ok(_) => {
+      return 204;
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return 205;
+      }
+    }
+  }
+
+  // 保護表 64 KiB 超 -> TooLarge(1)
+  let huge_sl = repeat_char(32, 65537);
+  match parse_safelist(&huge_sl) {
+    Ok(_) => {
+      return 206;
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return 207;
+      }
+    }
+  }
+  // 保護表 1025 件 -> TooLarge(1)
+  let mut many_sl = "{\"schema_version\":\"v1\",\"entries\":[".as_bytes();
+  i = 0;
+  while i < 1025 {
+    if i > 0 {
+      many_sl = many_sl.concat(&",".as_bytes());
+    }
+    many_sl = many_sl.concat(&"{\"kind\":\"host\",\"value\":\"a\"}".as_bytes());
+    i = i + 1;
+  }
+  many_sl = many_sl.concat(&"]}".as_bytes());
+  match parse_safelist(&many_sl) {
+    Ok(_) => {
+      return 208;
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return 209;
+      }
+    }
+  }
+
+  // 出所許可表 257 件 -> TooLarge(1)
+  let mut many_src = "{\"schema_version\":\"v1\",\"sources\":[".as_bytes();
+  i = 0;
+  while i < 257 {
+    if i > 0 {
+      many_src = many_src.concat(&",".as_bytes());
+    }
+    many_src = many_src.concat(&"\"s\"".as_bytes());
+    i = i + 1;
+  }
+  many_src = many_src.concat(&"]}".as_bytes());
+  match parse_sources(&many_src) {
+    Ok(_) => {
+      return 210;
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return 211;
+      }
+    }
+  }
+
+  // 失効通知 16 KiB 超 -> TooLarge(1)
+  match parse_revocation(&repeat_char(32, 16385)) {
+    Ok(_) => {
+      return 212;
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return 213;
+      }
+    }
+  }
+  // 失効通知 reason 513 バイト -> TooLarge(1)
+  let long_reason = "{\"indicator_id\":\"x\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"".as_bytes().concat(&repeat_char(97, 513)).concat(&"\"}".as_bytes());
+  match parse_revocation(&long_reason) {
+    Ok(_) => {
+      return 214;
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return 215;
+      }
+    }
+  }
+  return 0;
+}
+
+fn test_store_bounds_and_pruning(safelist: &Safelist, sources: &Sources) -> Result<Int, Int>
+  intent "Store の保持件数上限と期限切れ回収および Verifier 集計の整合性を試験する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut store = new_store_with_limits(2, 2);
+  let i1 = parse_indicator(&make_indicator(&"id_1", &"ip", &"203.0.113.1", &"2026-12-05T01:00:00Z"), &safelist, &sources).map_err(|e| 301)?;
+  let i2 = parse_indicator(&make_indicator(&"id_2", &"ip", &"203.0.113.2", &"2026-12-05T02:00:00Z"), &safelist, &sources).map_err(|e| 302)?;
+  let i3 = parse_indicator(&make_indicator(&"id_3", &"ip", &"203.0.113.3", &"2026-12-05T02:00:00Z"), &safelist, &sources).map_err(|e| 303)?;
+  if merge(&mut store, i1).is_err() || merge(&mut store, i2).is_err() {
+    return Err(304);
+  }
+  if store_indicator_count(&store) != 2 {
+    return Err(305);
+  }
+  // 3 件目は上限超過で TooLarge(1)
+  match merge(&mut store, i3.clone()) {
+    Ok(_) => {
+      return Err(306);
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return Err(307);
+      }
+    }
+  }
+  // 01:00:00Z で id_1 が期限切れ -> prune_expired で 1 件回収され id_3 が入る
+  let t_prune = parse_utc(&"2026-12-05T01:00:00Z").ok_or(308)?;
+  if prune_expired(&mut store, &t_prune) != 1 || store_indicator_count(&store) != 1 {
+    return Err(309);
+  }
+  if merge(&mut store, i3).is_err() || store_indicator_count(&store) != 2 {
+    return Err(310);
+  }
+
+  // revoked_ids も上限 2 件で有界
+  let r1 = parse_revocation(&"{\"indicator_id\":\"r1\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"fp\"}".as_bytes()).map_err(|e| 311)?;
+  let r2 = parse_revocation(&"{\"indicator_id\":\"r2\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"fp\"}".as_bytes()).map_err(|e| 312)?;
+  let r3 = parse_revocation(&"{\"indicator_id\":\"r3\",\"revoked_at\":\"2026-12-05T00:05:00Z\",\"reason\":\"fp\"}".as_bytes()).map_err(|e| 313)?;
+  if !revoke(&mut store, &r1) || !revoke(&mut store, &r2) || revoke(&mut store, &r3) {
+    return Err(314);
+  }
+  if store_revoked_count(&store) != 2 {
+    return Err(315);
+  }
+
+  // Verifier のインクリメンタル summarize と prune_expired_candidates の確認
+  let mut verifier = new_verifier(safelist.clone(), sources.clone());
+  let t0 = parse_utc(&"2026-12-05T00:00:01Z").ok_or(316)?;
+  let t1 = parse_utc(&"2026-12-05T00:00:02Z").ok_or(317)?;
+  if admit(&mut verifier, &make_indicator(&"v1", &"ip", &"203.0.113.11", &"2026-12-05T01:00:00Z"), &"op", &t0) != "candidate" {
+    return Err(318);
+  }
+  if admit(&mut verifier, &make_indicator(&"v2", &"ip", &"203.0.113.12", &"2026-12-05T02:00:00Z"), &"op", &t0) != "candidate" {
+    return Err(319);
+  }
+  let _ = verify(&mut verifier, &"v1", &None, &"op", &t0);
+  if !mark_distributed(&mut verifier, &"v1", &"op", &t0, &t1) {
+    return Err(320);
+  }
+  let s1 = summarize(&verifier, &t0, &t1);
+  if s1.ingested != 2 || s1.verified != 1 || s1.active != 1 || s1.pending != 1 {
+    return Err(321);
+  }
+  if prune_expired_candidates(&mut verifier, &t_prune) != 1 {
+    return Err(322);
+  }
+  let s2 = summarize(&verifier, &t_prune, &t_prune);
+  if s2.ingested != 2 || s2.verified != 1 || s2.active != 0 || s2.pending != 1 {
+    return Err(323);
+  }
+  return Ok(0);
+}
+
+fn run_all() -> Result<Int, Int>
+  intent "第5段の全試験を Result で実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let sl_json = "{\"schema_version\":\"v1\",\"entries\":[{\"kind\":\"cidr\",\"value\":\"192.0.2.0/24\"},{\"kind\":\"cidr\",\"value\":\"2001:db8::/48\"},{\"kind\":\"host\",\"value\":\"admin.example\"}]}".as_bytes();
+  let src_json = "{\"schema_version\":\"v1\",\"sources\":[\"sigix\"]}".as_bytes();
+  let safelist = parse_safelist(&sl_json).map_err(|e| 1)?;
+  let sources = parse_sources(&src_json).map_err(|e| 2)?;
+  let r1 = test_safelist_loopholes(&safelist, &sources);
+  if r1 != 0 {
+    return Err(r1);
+  }
+  let r2 = test_input_limits(&safelist, &sources);
+  if r2 != 0 {
+    return Err(r2);
+  }
+  return test_store_bounds_and_pruning(&safelist, &sources);
+}
+
+pub fn run() -> Int
+  intent "第5段の抜け道・上限・有界化試験を実行する"
+  requires none
+  ensures none
+  effects none
+{
+  return match run_all() {
+    Ok(code) => code,
+    Err(code) => code,
+  };
+}

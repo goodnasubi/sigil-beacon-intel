@@ -101,6 +101,27 @@ impl Record {
 pub struct Journal {
   path: Path,
   stored_records: List<Record>,
+  delivery_records: List<Record>,
+  max_records: Int,
+}
+
+pub fn max_journal_records() -> Int
+  intent "ジャーナルの最大保持件数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return 10000;
+}
+
+fn is_delivery_op(op: &String) -> Bool
+  intent "配送試行・送信確認の記録か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let name = op.clone();
+  return name == "attempt-indicator" || name == "sent-indicator" || name == "attempt-revocation" || name == "sent-revocation";
 }
 
 fn entry_path(path: &Path, index: Int) -> Path
@@ -138,19 +159,27 @@ fn decode(bytes: &Bytes) -> Result<Record, String>
   return Ok(entry.with_audience(audience));
 }
 
-pub fn read_journal(path: Path) -> Result<Journal, String>
-  intent "保護された状態ディレクトリの連続したジャーナルを読む"
-  requires none
+pub fn read_journal_bounded(path: Path, limit: Int) -> Result<Journal, String>
+  intent "保護された状態ディレクトリの連続したジャーナルを上限付きで読む"
+  requires limit > 0
   ensures none
   effects fs.read
 {
   let mut records = List.new();
+  let mut deliveries = List.new();
   let mut reading = true;
   while reading {
     let next = entry_path(&path, records.len());
     match fs.read_bytes(&next, 1048576) {
       Ok(bytes) => {
-        records.push(decode(&bytes)?);
+        if records.len() >= limit {
+          return Err("journal record limit exceeded");
+        }
+        let item = decode(&bytes)?;
+        if is_delivery_op(&item.op()) {
+          deliveries.push(item.clone());
+        }
+        records.push(item);
       }
       Err(err) => {
         match err {
@@ -171,7 +200,16 @@ pub fn read_journal(path: Path) -> Result<Journal, String>
       }
     }
   }
-  return Ok(Journal { path: path, stored_records: records });
+  return Ok(Journal { path: path, stored_records: records, delivery_records: deliveries, max_records: limit });
+}
+
+pub fn read_journal(path: Path) -> Result<Journal, String>
+  intent "保護された状態ディレクトリの連続したジャーナルを既定上限で読む"
+  requires none
+  ensures none
+  effects fs.read
+{
+  return read_journal_bounded(path, max_journal_records());
 }
 
 impl Journal {
@@ -184,15 +222,24 @@ impl Journal {
     return self.stored_records.clone();
   }
 
+  pub fn deliveries(self: &Journal) -> List<Record>
+    intent "配送試行と送信確認の記録だけを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.delivery_records.clone();
+  }
+
   pub fn contains(self: &Journal, op: &String, id: &String, data: &String) -> Bool
-    intent "同じ ID・メッセージ種別・宛先の記録を探す"
+    intent "配送記録の中から同じ ID・メッセージ種別・宛先を探す"
     requires none
     ensures none
     effects none
   {
     let mut i = 0;
-    while i < self.stored_records.len() {
-      match self.stored_records.get(i) {
+    while i < self.delivery_records.len() {
+      match self.delivery_records.get(i) {
         Some(entry) => {
           if entry.op() == op.clone() && entry.id() == id.clone() && entry.data() == data.clone() {
             return true;
@@ -206,11 +253,14 @@ impl Journal {
   }
 
   pub fn append(self: &mut Journal, entry: Record) -> Result<Bool, String>
-    intent "ファイル置換と親ディレクトリ同期で追記を確定する"
+    intent "上限を検査しファイル置換と親ディレクトリ同期で追記を確定する"
     requires none
     ensures none
     effects fs
   {
+    if self.stored_records.len() >= self.max_records {
+      return Err("journal record limit exceeded");
+    }
     let mut fields = List.new();
     fields.push(entry.op());
     fields.push(entry.id());
@@ -239,6 +289,9 @@ impl Journal {
     let dir = fs.open_dir(&self.path).map_err(|e| "cannot open state directory")?;
     dir.sync().map_err(|e| "cannot sync state directory")?;
     dir.close().map_err(|e| "cannot close state directory")?;
+    if is_delivery_op(&entry.op()) {
+      self.delivery_records.push(entry.clone());
+    }
     self.stored_records.push(entry);
     return Ok(true);
   }
