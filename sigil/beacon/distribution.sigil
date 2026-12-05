@@ -187,3 +187,70 @@ pub fn envelope(data: &String, kind: &String, updates: &Option<(String, String, 
   nodes.push(JsonNode.Object(root));
   return json.stringify(&JsonValue.new(nodes, index)).ok()?.to_string_utf8().ok();
 }
+
+pub fn profile_accepts(component: &String, kind: &String) -> Bool
+  intent "遮断部品が扱える種別だけを専用キューに配布する"
+  requires none
+  ensures none
+  effects none
+{
+  return match component.clone() {
+    "sigil-aegis-waf" => kind.clone() != "tls_fingerprint",
+    "sigil-shield-tls" => kind.clone() == "ip" || kind.clone() == "cidr" || kind.clone() == "tls_fingerprint",
+    _ => true,
+  };
+}
+
+pub fn profile_updates(component: &String, updates: &Option<(String, String, String)>) -> Option<(String, String, String)>
+  intent "TLS 終端の未対応のレート制限を監視強化へ弱める"
+  requires none
+  ensures none
+  effects none
+{
+  match updates {
+    Some((value, confidence, action)) => {
+      if component.clone() == "sigil-shield-tls" && action.clone() == "rate_limit" {
+        return Some((value.clone(), confidence.clone(), "observe"));
+      }
+    }
+    None => {}
+  }
+  return updates.clone();
+}
+
+fn seer_reference(data: &String) -> Option<String>
+  intent "Seer の候補から再現記録への参照を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  let value = json.parse(&data.as_bytes()).ok()?;
+  let nodes = value.nodes();
+  let fields = object_fields(&nodes, value.root())?;
+  if str_field(&nodes, &fields, &"source_component").unwrap_or("") != "sigil-seer-preempt" || str_field(&nodes, &fields, &"status").unwrap_or("") != "candidate" {
+    return None;
+  }
+  return str_field(&nodes, &fields, &"evidence_ref");
+}
+
+pub fn seer_candidate(data: &String) -> Bool
+  intent "Seer の候補は再現記録の不透明な参照 ID を要求する"
+  requires none
+  ensures none
+  effects none
+{
+  let reference = seer_reference(&data).unwrap_or("").as_bytes();
+  if reference.byte_len() == 0 || reference.byte_len() > 256 {
+    return false;
+  }
+  let mut i = 0;
+  while i < reference.byte_len() {
+    let byte = reference.get(i).unwrap_or(0);
+    let alphanumeric = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+    if !alphanumeric && byte != 45 && byte != 46 && byte != 95 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
