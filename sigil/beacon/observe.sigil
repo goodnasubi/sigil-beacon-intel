@@ -1,0 +1,167 @@
+module beacon.observe
+  targets server
+  trust none
+
+use beacon.core.Summary;
+
+fn component() -> String
+  intent "Argus へ登録する出力元名を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return "sigil-beacon-intel";
+}
+
+fn object(nodes: &mut List<JsonNode>, pairs: List<(String, JsonNode)>) -> Int
+  intent "フィールドとノードを JSON オブジェクトに組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut fields = List.new();
+  let mut i = 0;
+  while i < pairs.len() {
+    match pairs.get(i) {
+      Some((key, value)) => {
+        fields.push(JsonField.new(key.clone(), nodes.len()));
+        nodes.push(value.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let index = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return index;
+}
+
+fn encode(nodes: List<JsonNode>, root: Int) -> String
+  intent "定型の JSON オブジェクトを一行にする"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = json.stringify(&JsonValue.new(nodes, root)).unwrap_or(Bytes.new());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+fn timestamp(utc: &String) -> String
+  intent "検証済み UTC 表記を Argus のミリ秒精度へ揃える"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = utc.as_bytes();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < 19 {
+    if i == 10 {
+      out.push(84);
+    } else {
+      out.push(bytes.get(i).unwrap_or(48));
+    }
+    i = i + 1;
+  }
+  out.push(46);
+  let mut in_fraction = bytes.get(19).unwrap_or(0) == 46;
+  i = 20;
+  while i < 23 {
+    let byte = bytes.get(i).unwrap_or(0);
+    in_fraction = in_fraction && byte >= 48 && byte <= 57;
+    if in_fraction {
+      out.push(byte);
+    } else {
+      out.push(48);
+    }
+    i = i + 1;
+  }
+  out.push(90);
+  return out.to_string_utf8().unwrap_or("");
+}
+
+pub fn event(utc: &String, outcome: &String)
+  intent "指標や監査データを含めず定型メッセージを stderr へ書く"
+  requires none
+  ensures none
+  effects console
+{
+  let (level, msg) = match outcome.clone() {
+    "candidate" => ("INFO", "indicator ingested"),
+    "verified" => ("INFO", "indicator verified"),
+    "downgraded" => ("WARN", "indicator downgraded"),
+    "rejected" => ("WARN", "indicator rejected"),
+    "revoked" => ("INFO", "indicator revoked"),
+    "expired" => ("INFO", "indicator expired"),
+    "distributed" => ("INFO", "indicator delivery acknowledged"),
+    "revocation sent" => ("INFO", "revocation delivery acknowledged"),
+    "delivery pending" => ("WARN", "queue delivery pending"),
+    "subscribers unavailable" => ("WARN", "subscriber list unavailable or invalid; retry with BEACON_SUBSCRIBERS"),
+    _ => ("ERROR", "beacon command failed"),
+  };
+  let mut nodes = List.new();
+  let mut pairs = List.new();
+  pairs.push(("ts", JsonNode.Str(timestamp(&utc))));
+  pairs.push(("component", JsonNode.Str(component())));
+  pairs.push(("level", JsonNode.Str(level)));
+  pairs.push(("msg", JsonNode.Str(msg)));
+  let root = object(&mut nodes, pairs);
+  console.err(&encode(nodes, root));
+}
+
+fn metric(utc: &String, name: String, kind: String, value: Int)
+  intent "固定の component ラベルだけを持つメトリクスを出力する"
+  requires none
+  ensures none
+  effects console
+{
+  let mut nodes = List.new();
+  let mut label_fields = List.new();
+  label_fields.push(("component", JsonNode.Str(component())));
+  let labels = object(&mut nodes, label_fields);
+  let label_node = nodes.get(labels).map(|node| node.clone()).unwrap_or(JsonNode.Null);
+  let mut pairs = List.new();
+  pairs.push(("ts", JsonNode.Str(timestamp(&utc))));
+  pairs.push(("component", JsonNode.Str(component())));
+  pairs.push(("name", JsonNode.Str(name)));
+  pairs.push(("type", JsonNode.Str(kind)));
+  pairs.push(("value", JsonNode.Int(value)));
+  pairs.push(("labels", label_node));
+  let root = object(&mut nodes, pairs);
+  console.log(&encode(nodes, root));
+}
+
+pub fn metrics(utc: &String, total: &Summary)
+  intent "Argus 向けに累積カウンターと現在のゲージを NDJSON で出力する"
+  requires none
+  ensures none
+  effects console
+{
+  metric(&utc, "beacon_indicators_ingested_total", "counter", total.ingested);
+  metric(&utc, "beacon_indicators_verified_total", "counter", total.verified);
+  metric(&utc, "beacon_indicators_rejected_total", "counter", total.rejected);
+  metric(&utc, "beacon_indicators_revoked_total", "counter", total.revoked);
+  metric(&utc, "beacon_active_indicators", "gauge", total.active);
+}
+
+pub fn status(total: &Summary, last_distribution: Option<String>)
+  intent "Orchestra に個別指標を含まない配布状況を出力する"
+  requires none
+  ensures none
+  effects console
+{
+  let mut nodes = List.new();
+  let last = match last_distribution {
+    Some(utc) => JsonNode.Str(utc),
+    None => JsonNode.Null,
+  };
+  let mut pairs = List.new();
+  pairs.push(("schema_version", JsonNode.Str("v1")));
+  pairs.push(("active_indicators", JsonNode.Int(total.active)));
+  pairs.push(("pending_verification", JsonNode.Int(total.pending)));
+  pairs.push(("rejected_indicators", JsonNode.Int(total.rejected)));
+  pairs.push(("revoked_indicators", JsonNode.Int(total.revoked)));
+  pairs.push(("last_distributed_at", last));
+  let root = object(&mut nodes, pairs);
+  console.log(&encode(nodes, root));
+}

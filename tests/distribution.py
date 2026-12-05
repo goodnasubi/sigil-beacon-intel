@@ -108,13 +108,16 @@ class DistributionTest(unittest.TestCase):
         path.write_text(json.dumps(value), encoding="utf-8")
         return str(path)
 
-    def beacon(self, *args, expected=0):
+    def invoke(self, *args, expected=0):
         done = subprocess.run(
             [BEACON, *args], env=self.environment, capture_output=True, text=True, timeout=20
         )
         self.assertEqual(done.returncode, expected, (args, done.stdout, done.stderr))
         self.assertEqual(self.queue.errors, [])
-        return done.stdout
+        return done
+
+    def beacon(self, *args, expected=0):
+        return self.invoke(*args, expected=expected).stdout
 
     def indicator(self, indicator_id):
         return self.write(indicator_id, {
@@ -233,6 +236,157 @@ class DistributionTest(unittest.TestCase):
             ("unpublished", "revocation", "aegis"),
             ("unpublished", "revocation", "sigix"),
         ])
+
+
+    def test_stage4_component_contracts(self):
+        self.write("sources", {"schema_version": "v1", "sources": ["sigil-seer-preempt"]})
+        waf = "sigil-aegis-waf"
+        tls = "sigil-shield-tls"
+        self.write("subscribers", [waf, tls, "tenant-opaque-subscriber"])
+        self.environment["BEACON_ACTOR"] = "operator-secret-token"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05t10:00:02.1+00:00"
+
+        def snapshot():
+            result = self.invoke("status")
+            self.assertEqual(result.stderr, "")
+            return json.loads(result.stdout)
+
+        self.assertEqual(snapshot(), {
+            "schema_version": "v1",
+            "active_indicators": 0,
+            "pending_verification": 0,
+            "rejected_indicators": 0,
+            "revoked_indicators": 0,
+            "last_distributed_at": None,
+        })
+
+        def submit(key, kind, value, **overrides):
+            candidate = json.loads(Path(self.indicator(key)).read_text(encoding="utf-8"))
+            candidate.update({
+                "kind": kind,
+                "value": value,
+                "source_component": "sigil-seer-preempt",
+                "evidence_ref": "repro-secret-session",
+                **overrides,
+            })
+            return self.write(key, candidate)
+
+        url = "/login?token=url-secret-token"
+        fingerprint = "a1" * 16
+        ip = "203.0.113.42"
+        report = self.write("pattern-report", {
+            "indicator_id": "unique-url-id",
+            "kind": "url_pattern",
+            "value": url,
+            "observations": [],
+            "cases": [
+                {"expected_match": True, "matched": True},
+                {"expected_match": False, "matched": False},
+            ],
+        })
+        url_path = submit("unique-url-id", "url_pattern", url)
+        fp_path = submit("unique-tls-id", "tls_fingerprint", fingerprint)
+        ip_path = submit("unique-ip-id", "ip", ip, confidence="medium", action_hint="rate_limit")
+        bad_path = submit("bad-ref-id", "url_pattern", url, evidence_ref="https://example.invalid/token-secret")
+        wrong_source = submit("bad-source-id", "ip", ip, source_component="sigix")
+        not_candidate = submit("bad-status-id", "ip", ip, status="verified")
+
+        operations = [
+            self.invoke("ingest-seer", bad_path, expected=1),
+            self.invoke("ingest-seer", wrong_source, expected=1),
+            self.invoke("ingest-seer", not_candidate, expected=1),
+            self.invoke("ingest-seer", url_path),
+            self.invoke("ingest-seer", fp_path),
+            self.invoke("ingest-seer", ip_path),
+            self.invoke("ingest-seer", ip_path),
+        ]
+        self.assertEqual(snapshot()["pending_verification"], 3)
+        operations += [
+            self.invoke("verify", "unique-url-id", report),
+            self.invoke("verify", "unique-tls-id"),  # Insufficient evidence downgrades to observe.
+            self.invoke("verify", "unique-ip-id"),
+        ]
+        for operation in operations:
+            for line in operation.stderr.splitlines():
+                self.assertEqual(json.loads(line)["ts"], "2026-12-05T10:00:02.100Z")
+
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:03Z"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T10:00:04Z"
+        self.queue.reject.add(("unique-ip-id", "indicator", "tenant-opaque-subscriber"))
+        operations.append(self.invoke("publish", expected=1))
+        self.assertEqual(snapshot()["last_distributed_at"], "2026-12-05T10:00:04Z")
+        self.queue.reject.clear()
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T10:00:05Z"
+        operations.append(self.invoke("publish"))
+        self.assertEqual(snapshot()["active_indicators"], 3)
+        self.assertEqual(snapshot()["last_distributed_at"], "2026-12-05T10:00:05Z")
+
+        for component, kinds in ((waf, {"url_pattern", "ip"}), (tls, {"tls_fingerprint", "ip"})):
+            payloads = {job["payload"]["kind"]: job["payload"] for job in self.queue.jobs[component]}
+            self.assertEqual(set(payloads), kinds)
+            self.assertEqual(payloads["ip"]["action_hint"], "rate_limit" if component == waf else "observe")
+        self.assertEqual(self.queue.jobs[waf][0]["payload"]["action_hint"], "block")
+        self.assertEqual(self.queue.jobs[tls][0]["payload"]["action_hint"], "observe")
+
+        revocation = self.write("revocation", {
+            "indicator_id": "unique-url-id",
+            "revoked_at": "2026-12-05T10:00:05Z",
+            "reason": "revocation-secret-token",
+        })
+        operations.append(self.invoke("revoke", revocation))
+        self.assertEqual(self.queue.jobs[tls][-1]["type"], "revocation")
+        current = snapshot()
+        self.assertEqual(current["active_indicators"], 2)
+        self.assertEqual(current["pending_verification"], 0)
+        self.assertEqual(current["rejected_indicators"], 3)
+        self.assertEqual(current["revoked_indicators"], 1)
+        self.assertEqual(current["last_distributed_at"], "2026-12-05T10:00:05Z")
+
+        logs = "".join(operation.stderr for operation in operations)
+        messages = set()
+        for line in logs.splitlines():
+            self.assertLessEqual(len(line.encode("utf-8")) + 1, 65536)
+            event = json.loads(line)
+            self.assertEqual(set(event), {"ts", "component", "msg", "level"})
+            self.assertEqual(event["component"], "sigil-beacon-intel")
+            self.assertRegex(event["ts"], r"^2026-12-05T10:00:\d{2}\.\d{3}Z$")
+            self.assertIn(event["level"], {"INFO", "WARN"})
+            messages.add(event["msg"])
+        self.assertTrue({
+            "indicator ingested", "indicator verified", "indicator downgraded", "indicator rejected",
+            "indicator delivery acknowledged", "indicator revoked", "queue delivery pending",
+        }.issubset(messages))
+        self.assertEqual(logs.count("indicator ingested"), 3)
+
+        metrics = self.invoke("metrics").stdout
+        samples = [json.loads(line) for line in metrics.splitlines()]
+        self.assertEqual(len(samples), 5)
+        self.assertEqual({sample["name"]: sample["value"] for sample in samples}, {
+            "beacon_indicators_ingested_total": 3,
+            "beacon_indicators_verified_total": 3,
+            "beacon_indicators_rejected_total": 3,
+            "beacon_indicators_revoked_total": 1,
+            "beacon_active_indicators": 2,
+        })
+        for sample in samples:
+            self.assertEqual(sample["labels"], {"component": "sigil-beacon-intel"})
+            self.assertEqual(sample["component"], "sigil-beacon-intel")
+            self.assertEqual(sample["type"], "counter" if sample["name"].endswith("_total") else "gauge")
+            self.assertEqual(sample["ts"], "2026-12-05T10:00:05.000Z")
+
+        output = logs + metrics + json.dumps(current)
+        for value in (
+            url, ip, fingerprint, "url-secret-token", "operator-secret-token", "repro-secret-session",
+            "revocation-secret-token", "token-secret", "unique-url-id", "unique-ip-id", "unique-tls-id",
+            "tenant-opaque-subscriber",
+        ):
+            self.assertNotIn(value, output)
+
+        # The upper bound alone reaching expiry removes indicators from both readouts.
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:59:59Z"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05T11:00:00Z"
+        self.assertEqual(snapshot()["active_indicators"], 0)
+        self.assertEqual(snapshot()["last_distributed_at"], "2026-12-05T10:00:05Z")
 
 
 if __name__ == "__main__":

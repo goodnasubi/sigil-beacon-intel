@@ -60,3 +60,10 @@ SIGIL_SRC=/path/to/sigil scripts/build-beacon.sh ./beacon
 `revoke` は失効を永続化した直後にキュー投入を試みます。`publish` は未達の失効を先に再送し、その後で検証済みかつ期限内の指標を配布します。一部の宛先に失敗した場合も他の宛先への投入は続き、未達が残れば終了コード 1 を返します。確認済みの投入は記録から省略されます。キューがジョブを受理した後に確認応答が失われると、同一内容のジョブが再送される場合があります。
 
 通し試験はビルド後に `python3 tests/distribution.py ./beacon` で実行できます。
+
+## 第4段の部品連携
+
+- **seer-preempt** は v1 指標 JSON を `./beacon ingest-seer candidate.json` に渡します。`source_component` は `sigil-seer-preempt`、`status` は `candidate`、`evidence_ref` は再現記録の参照 ID（1〜256 バイトの ASCII 英数字、`-`、`_`、`.`）です。出所許可表に `sigil-seer-preempt` を登録してください。候補は既存の関門 A を通り、配布には `verify` が必要です。
+- **aegis-waf / shield-tls** は購読部品名にそれぞれ `sigil-aegis-waf`、`sigil-shield-tls` を指定します。専用キューの v1 エンベロープを受け取ります。aegis-waf は `ip`・`cidr`・`host`・`url_pattern`、shield-tls は `ip`・`cidr`・`tls_fingerprint` が対象です。shield-tls 向けの `rate_limit` は `observe` に弱めます。失効通知は各購読先と該当する過去の宛先に届きます。適用は受け手のポリシーに従います。
+- **argus-observe** は操作イベントを標準エラーから収集できます。イベントは ADR 0067 の UTF-8 NDJSON で、`beacon metrics` は同契約のメトリクスを標準出力に 5 行出します。累積カウンターは永続化した監査履歴から再構成します。`beacon_indicators_ingested_total` は新規受理、`beacon_indicators_verified_total` は格下げを含む検証通過、`beacon_indicators_rejected_total` と `beacon_indicators_revoked_total` は記録された却下・失効を数えます。ラベルは固定の `component` だけです。
+- **orchestra** は同じ状態ディレクトリと現在の UTC 誤差区間を指定して `./beacon status` を実行します。標準出力に `schema_version: "v1"`、`active_indicators`、`pending_verification`、`rejected_indicators`、`revoked_indicators`、`last_distributed_at` を持つ JSON を 1 行出します。有効件数は配布対象の宛先すべてへの投入が確認され、かつ UTC 区間全体で有効な指標を数え、`beacon_active_indicators` と一致します。検証待ちは UTC 区間全体で有効な未検証候補、却下・失効は累計です。最終配布時刻は宛先単位で投入確認した指標の最新 UTC 上端です。配布確認がまだない場合は `null` です。緊急失効には既存の `beacon revoke FILE` を利用できます。

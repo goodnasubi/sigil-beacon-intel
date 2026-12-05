@@ -1012,3 +1012,101 @@ pub fn distribution_fields(verifier: &Verifier, id: &String, lower: &Utc, upper:
   let item = verified_indicator(&verifier, &id)?;
   return Some((item.value, item.confidence, item.action));
 }
+
+pub struct Summary {
+  ingested: Int,
+  verified: Int,
+  rejected: Int,
+  revoked: Int,
+  active: Int,
+  pending: Int,
+}
+
+pub fn summarize(verifier: &Verifier, lower: &Utc, upper: &Utc) -> Summary
+  intent "監査履歴の累計と UTC 区間内の現在の指標数を集計する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut total = Summary { ingested: 0, verified: 0, rejected: 0, revoked: 0, active: 0, pending: 0 };
+  let mut i = 0;
+  while i < verifier.audit.len() {
+    match verifier.audit.get(i) {
+      Some(event) => {
+        match event.status {
+          "candidate" => {
+            total.ingested = total.ingested + 1;
+          }
+          "verified" => {
+            total.verified = total.verified + 1;
+          }
+          "rejected" => {
+            total.rejected = total.rejected + 1;
+          }
+          "revoked" => {
+            total.revoked = total.revoked + 1;
+          }
+          _ => {}
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < verifier.candidates.indicators.len() {
+    match verifier.candidates.indicators.get(i) {
+      Some(item) => {
+        if !utc_before(&lower, &item.created) && utc_before(&upper, &item.expires) {
+          match latest(&verifier, &item.id) {
+            Some(event) => {
+              match event.status {
+                "candidate" => {
+                  total.pending = total.pending + 1;
+                }
+                "distributed" => {
+                  total.active = total.active + 1;
+                }
+                _ => {}
+              }
+            }
+            None => {}
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return total;
+}
+
+pub fn audit_count(verifier: &Verifier) -> Int
+  intent "直前の操作が新しい監査記録を追加したか判定できるようにする"
+  requires none
+  ensures none
+  effects none
+{
+  return verifier.audit.len();
+}
+
+pub fn audit_outcome(event: &AuditEntry) -> String
+  intent "監査記録から秘密を含まない定型の結果だけを取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  return match event.reason {
+    AuditReason.Downgraded => "downgraded",
+    _ => event.status.clone(),
+  };
+}
+
+pub fn reject_submission(verifier: &mut Verifier, actor: &String, at: &Utc) -> String
+  intent "連携入口で拒否した候補を入力データなしで記録する"
+  requires none
+  ensures none
+  effects none
+{
+  return append_audit(&mut verifier, &"", &actor, &at, "rejected", AuditReason.NonCandidate);
+}
