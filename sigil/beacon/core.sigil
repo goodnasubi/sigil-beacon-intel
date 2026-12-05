@@ -1,0 +1,604 @@
+// ADR 0078 決定 7 段 1。入力と時刻は呼び出し側が供給する。
+
+module beacon.core
+  targets server
+  trust none
+
+use beacon.jsonutil.JsonError;
+use beacon.jsonutil.array_items;
+use beacon.jsonutil.child;
+use beacon.jsonutil.keys_exactly;
+use beacon.jsonutil.object_fields;
+use beacon.jsonutil.parse_json;
+use beacon.jsonutil.str_field;
+use beacon.jsonutil.string_at;
+use beacon.network.Network;
+use beacon.network.ascii_lower;
+use beacon.network.hex_digit;
+use beacon.network.network_text;
+use beacon.network.overlaps;
+use beacon.network.parse_network;
+use beacon.network.wide;
+use beacon.utc.Utc;
+use beacon.utc.parse_utc;
+use beacon.utc.ttl_within;
+use beacon.utc.utc_before;
+
+pub struct Indicator {
+  id: String,
+  kind: String,
+  value: String,
+  source: String,
+  observed: Utc,
+  confidence: String,
+  action: String,
+  created: Utc,
+  expires: Utc,
+  evidence: String,
+  status: String,
+}
+
+pub struct Target {
+  kind: String,
+  value: String,
+  address: Option<Network>,
+}
+
+pub struct Safelist {
+  entries: List<Target>,
+}
+
+pub struct Sources {
+  names: List<String>,
+}
+
+fn lower_letter(c: Int) -> Bool
+  intent "ASCII 英小文字か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return c >= 97 && c <= 122;
+}
+
+fn digit(c: Int) -> Bool
+  intent "ASCII 十進数字か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return c >= 48 && c <= 57;
+}
+
+fn identifier(s: &String, max: Int) -> Bool
+  intent "小文字・数字・ハイフン・アンダースコアの識別子を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n == 0 || n > max {
+    return false;
+  }
+  let mut i = 0;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    if !lower_letter(c) && !digit(c) && c != 45 && c != 95 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn host(s: &String) -> Option<String>
+  intent "DNS ホスト名を小文字と末尾ドットなしの形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut n = b.byte_len();
+  if n > 0 && b.get(n - 1).unwrap_or(0) == 46 {
+    n = n - 1;
+  }
+  if n == 0 || n > 253 {
+    return None;
+  }
+  let mut out = Bytes.new();
+  let mut label = 0;
+  let mut i = 0;
+  while i < n {
+    let c = ascii_lower(b.get(i).unwrap_or(0));
+    if c == 46 {
+      if label == 0 || b.get(i - 1).unwrap_or(0) == 45 {
+        return None;
+      }
+      label = 0;
+    } else {
+      if !(lower_letter(c) || digit(c) || (c == 45 && label > 0)) || label == 63 {
+        return None;
+      }
+      label = label + 1;
+    }
+    out.push(c);
+    i = i + 1;
+  }
+  if label == 0 || b.get(n - 1).unwrap_or(0) == 45 {
+    return None;
+  }
+  return out.to_string_utf8().ok();
+}
+
+fn fingerprint(s: &String) -> Option<String>
+  intent "十六進指紋の区切りを外し小文字にする"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  let mut pair = 0;
+  let mut separated = false;
+  while i < b.byte_len() {
+    let c = ascii_lower(b.get(i).unwrap_or(0));
+    if c == 58 {
+      if pair != 2 {
+        return None;
+      }
+      separated = true;
+      pair = 0;
+    } else {
+      if hex_digit(c) < 0 || (separated && pair == 2) {
+        return None;
+      }
+      out.push(c);
+      pair = pair + 1;
+    }
+    i = i + 1;
+  }
+  if out.byte_len() == 0 || out.byte_len() % 2 != 0 || (separated && pair != 2) {
+    return None;
+  }
+  return out.to_string_utf8().ok();
+}
+
+fn visible(s: &String) -> Bool
+  intent "空文字列と制御文字を除く"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 32 || c == 127 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return b.byte_len() > 0;
+}
+
+fn normalize(kind: &String, input: &String, indicator: Bool) -> Result<Target, JsonError>
+  intent "種別に応じて値の正規形を得る"
+  requires none
+  ensures none
+  effects none
+{
+  if input.byte_len() > 512 {
+    return Err(JsonError.TooLarge);
+  }
+  if kind.clone() == "ip" || kind.clone() == "cidr" {
+    let cidr = kind.clone() == "cidr";
+    let address = parse_network(&input, cidr).ok_or(JsonError.BadValue)?;
+    if indicator && cidr && wide(&address) {
+      return Err(JsonError.ExcessiveCidr);
+    }
+    let value = network_text(&address, cidr);
+    return Ok(Target { kind: kind.clone(), value: value, address: Some(address) });
+  }
+  if kind.clone() == "host" {
+    let value = host(&input).ok_or(JsonError.BadValue)?;
+    let address = parse_network(&value, false);
+    return Ok(Target { kind: kind.clone(), value: value, address: address });
+  }
+  if kind.clone() == "tls_fingerprint" {
+    let value = fingerprint(&input).ok_or(JsonError.BadValue)?;
+    return Ok(Target { kind: kind.clone(), value: value, address: None });
+  }
+  if kind.clone() == "url_pattern" && visible(&input) {
+    return Ok(Target { kind: kind.clone(), value: input.clone(), address: None });
+  }
+  return Err(JsonError.BadValue);
+}
+
+pub fn parse_safelist(data: &Bytes) -> Result<Safelist, JsonError>
+  intent "保護対象の一覧を厳格に読み込む"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, 65536)?;
+  let nodes = v.nodes();
+  let fields = object_fields(&nodes, v.root()).ok_or(JsonError.BadSchema)?;
+  if !keys_exactly(&fields, &"schema_version,entries") {
+    return Err(JsonError.BadSchema);
+  }
+  if str_field(&nodes, &fields, &"schema_version").ok_or(JsonError.BadSchema)? != "v1" {
+    return Err(JsonError.BadVersion);
+  }
+  let root = child(&fields, &"entries").ok_or(JsonError.BadSchema)?;
+  let items = array_items(&nodes, root).ok_or(JsonError.BadSchema)?;
+  let mut entries = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let idx = items.get(i).map(|n| n + 0).unwrap_or(0);
+    let entry = object_fields(&nodes, idx).ok_or(JsonError.BadSchema)?;
+    if !keys_exactly(&entry, &"kind,value") {
+      return Err(JsonError.BadSchema);
+    }
+    let kind = str_field(&nodes, &entry, &"kind").ok_or(JsonError.BadSchema)?;
+    let input = str_field(&nodes, &entry, &"value").ok_or(JsonError.BadSchema)?;
+    entries.push(normalize(&kind, &input, false)?);
+    i = i + 1;
+  }
+  return Ok(Safelist { entries: entries });
+}
+
+pub fn parse_sources(data: &Bytes) -> Result<Sources, JsonError>
+  intent "出所許可表を厳格に読み込む"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, 65536)?;
+  let nodes = v.nodes();
+  let fields = object_fields(&nodes, v.root()).ok_or(JsonError.BadSchema)?;
+  if !keys_exactly(&fields, &"schema_version,sources") {
+    return Err(JsonError.BadSchema);
+  }
+  if str_field(&nodes, &fields, &"schema_version").ok_or(JsonError.BadSchema)? != "v1" {
+    return Err(JsonError.BadVersion);
+  }
+  let root = child(&fields, &"sources").ok_or(JsonError.BadSchema)?;
+  let items = array_items(&nodes, root).ok_or(JsonError.BadSchema)?;
+  let mut names = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let idx = items.get(i).map(|n| n + 0).unwrap_or(0);
+    let name = string_at(&nodes, idx).ok_or(JsonError.BadSchema)?;
+    if !visible(&name) {
+      return Err(JsonError.BadValue);
+    }
+    names.push(name);
+    i = i + 1;
+  }
+  return Ok(Sources { names: names });
+}
+
+fn allowed(sources: &Sources, source: &String) -> Bool
+  intent "出所が許可表に登録されているか照合する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < sources.names.len() {
+    if sources.names.get(i).map(|s| s.clone()).unwrap_or("") == source.clone() {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn protected_by(entry: &Target, candidate: &Target) -> Bool
+  intent "同値またはアドレス範囲の重なりを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if entry.kind == candidate.kind && entry.value == candidate.value {
+    return true;
+  }
+  return match entry.address {
+    Some(a) => match candidate.address {
+      Some(b) => overlaps(&a, &b),
+      None => false,
+    },
+    None => false,
+  };
+}
+
+fn protected(safelist: &Safelist, candidate: &Target) -> Bool
+  intent "保護表に該当するか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < safelist.entries.len() {
+    match safelist.entries.get(i) {
+      Some(entry) => {
+        if protected_by(&entry, &candidate) {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn confidence_allows(confidence: &String, action: &String) -> Bool
+  intent "確からしさに応じた推奨行動か検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let c = confidence.clone();
+  let a = action.clone();
+  return match c {
+    "low" => a == "observe",
+    "medium" => a == "observe" || a == "rate_limit",
+    "high" => a == "observe" || a == "rate_limit" || a == "block",
+    _ => false,
+  };
+}
+
+fn known_status(status: &String) -> Bool
+  intent "v1 の状態名か検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let s = status.clone();
+  return s == "candidate" || s == "verified" || s == "distributed" || s == "rejected" || s == "revoked" || s == "expired";
+}
+
+pub fn parse_indicator(data: &Bytes, safelist: &Safelist, sources: &Sources) -> Result<Indicator, JsonError>
+  intent "指標 v1 の形式、値域、保護表、出所を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, 16384)?;
+  let nodes = v.nodes();
+  let fields = object_fields(&nodes, v.root()).ok_or(JsonError.BadSchema)?;
+  if !keys_exactly(&fields, &"schema_version,indicator_id,kind,value,source_component,observed_at,confidence,action_hint,created_at,expires_at,evidence_ref,status") {
+    return Err(JsonError.BadSchema);
+  }
+  if str_field(&nodes, &fields, &"schema_version").ok_or(JsonError.BadSchema)? != "v1" {
+    return Err(JsonError.BadVersion);
+  }
+  let id = str_field(&nodes, &fields, &"indicator_id").ok_or(JsonError.BadSchema)?;
+  let kind = str_field(&nodes, &fields, &"kind").ok_or(JsonError.BadSchema)?;
+  let input = str_field(&nodes, &fields, &"value").ok_or(JsonError.BadSchema)?;
+  let source = str_field(&nodes, &fields, &"source_component").ok_or(JsonError.BadSchema)?;
+  let observed_text = str_field(&nodes, &fields, &"observed_at").ok_or(JsonError.BadSchema)?;
+  let confidence = str_field(&nodes, &fields, &"confidence").ok_or(JsonError.BadSchema)?;
+  let action = str_field(&nodes, &fields, &"action_hint").ok_or(JsonError.BadSchema)?;
+  let created_text = str_field(&nodes, &fields, &"created_at").ok_or(JsonError.BadSchema)?;
+  let expires_text = str_field(&nodes, &fields, &"expires_at").ok_or(JsonError.BadSchema)?;
+  let evidence = str_field(&nodes, &fields, &"evidence_ref").ok_or(JsonError.BadSchema)?;
+  let status = str_field(&nodes, &fields, &"status").ok_or(JsonError.BadSchema)?;
+  if !identifier(&id, 64) || !known_status(&status) {
+    return Err(JsonError.BadValue);
+  }
+  if evidence.byte_len() > 256 {
+    return Err(JsonError.TooLarge);
+  }
+  if !allowed(&sources, &source) {
+    return Err(JsonError.DisallowedSource);
+  }
+  if !confidence_allows(&confidence, &action) {
+    return Err(JsonError.InvalidConfidence);
+  }
+  let observed = parse_utc(&observed_text).ok_or(JsonError.InvalidTime)?;
+  let created = parse_utc(&created_text).ok_or(JsonError.InvalidTime)?;
+  let expires = parse_utc(&expires_text).ok_or(JsonError.InvalidTime)?;
+  let limit = match kind == "ip" || kind == "cidr" {
+    true => 86400,
+    false => 604800,
+  };
+  if !ttl_within(&created, &expires, limit) {
+    return Err(JsonError.InvalidTtl);
+  }
+  let target = normalize(&kind, &input, true)?;
+  if protected(&safelist, &target) {
+    return Err(JsonError.Protected);
+  }
+  return Ok(Indicator { id: id, kind: kind, value: target.value, source: source, observed: observed, confidence: confidence, action: action, created: created, expires: expires, evidence: evidence, status: status });
+}
+
+pub fn parse_batch(batch: &List<Bytes>, safelist: &Safelist, sources: &Sources) -> Result<List<Indicator>, JsonError>
+  intent "最大 256 件を各レコードの元バイト列から一括検査する"
+  requires none
+  ensures none
+  effects none
+{
+  if batch.len() > 256 {
+    return Err(JsonError.TooLarge);
+  }
+  let mut out = List.new();
+  let mut i = 0;
+  while i < batch.len() {
+    match batch.get(i) {
+      Some(input) => {
+        out.push(parse_indicator(&input, &safelist, &sources)?);
+      }
+      None => {
+        return Err(JsonError.BadSchema);
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+pub fn normalized_value(indicator: &Indicator) -> String
+  intent "正規化済みの指標値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return indicator.value.clone();
+}
+
+pub struct Revocation {
+  id: String,
+  revoked_at: Utc,
+  reason: String,
+}
+
+pub struct Store {
+  indicators: List<Indicator>,
+  revoked_ids: List<String>,
+}
+
+pub fn new_store() -> Store
+  intent "空の指標集合と失効集合を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Store { indicators: List.new(), revoked_ids: List.new() };
+}
+
+pub fn parse_revocation(data: &Bytes) -> Result<Revocation, JsonError>
+  intent "即時失効メッセージを読み込む"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, 16384)?;
+  let nodes = v.nodes();
+  let fields = object_fields(&nodes, v.root()).ok_or(JsonError.BadSchema)?;
+  if !keys_exactly(&fields, &"indicator_id,revoked_at,reason") {
+    return Err(JsonError.BadSchema);
+  }
+  let id = str_field(&nodes, &fields, &"indicator_id").ok_or(JsonError.BadSchema)?;
+  let timestamp = str_field(&nodes, &fields, &"revoked_at").ok_or(JsonError.BadSchema)?;
+  let reason = str_field(&nodes, &fields, &"reason").ok_or(JsonError.BadSchema)?;
+  if !identifier(&id, 64) || !visible(&reason) {
+    return Err(JsonError.BadValue);
+  }
+  let revoked_at = parse_utc(&timestamp).ok_or(JsonError.InvalidTime)?;
+  return Ok(Revocation { id: id, revoked_at: revoked_at, reason: reason });
+}
+
+fn revoked(store: &Store, id: &String) -> Bool
+  intent "失効済み ID を照合する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < store.revoked_ids.len() {
+    if store.revoked_ids.get(i).map(|s| s.clone()).unwrap_or("") == id.clone() {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn record_revocation(store: &mut Store, id: &String) -> Bool
+  intent "到着順にかかわらず失効済み ID を保存する"
+  requires none
+  ensures none
+  effects none
+{
+  if revoked(&store, &id) {
+    return false;
+  }
+  store.revoked_ids.push(id.clone());
+  return true;
+}
+
+pub fn revoke(store: &mut Store, event: &Revocation) -> Bool
+  intent "有効期限や通知時刻を待たずに指標を失効させる"
+  requires none
+  ensures none
+  effects none
+{
+  return record_revocation(&mut store, &event.id);
+}
+
+fn same_time(a: &Utc, b: &Utc) -> Bool
+  intent "表記が異なっても同じ UTC 時刻か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return !utc_before(&a, &b) && !utc_before(&b, &a);
+}
+
+fn same_indicator(a: &Indicator, b: &Indicator) -> Bool
+  intent "正規化済みの同一 ID の内容を比較する"
+  requires none
+  ensures none
+  effects none
+{
+  return a.kind == b.kind && a.value == b.value && a.source == b.source && a.confidence == b.confidence && a.action == b.action && a.evidence == b.evidence && a.status == b.status && same_time(&a.observed, &b.observed) && same_time(&a.created, &b.created) && same_time(&a.expires, &b.expires);
+}
+
+pub fn merge(store: &mut Store, item: Indicator) -> Result<Bool, JsonError>
+  intent "同一指標を重複登録せず失効を優先する"
+  requires none
+  ensures none
+  effects none
+{
+  if item.status == "revoked" {
+    return Ok(record_revocation(&mut store, &item.id));
+  }
+  if revoked(&store, &item.id) {
+    return Ok(false);
+  }
+  let mut i = 0;
+  while i < store.indicators.len() {
+    match store.indicators.get(i) {
+      Some(existing) => {
+        if existing.id == item.id {
+          if same_indicator(&existing, &item) {
+            return Ok(false);
+          }
+          return Err(JsonError.Conflict);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  store.indicators.push(item);
+  return Ok(true);
+}
+
+pub fn current(store: &Store, id: &String, lower: &Utc, upper: &Utc) -> Bool
+  intent "UTC 誤差区間の全体で期限内かつ未失効か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if utc_before(&upper, &lower) || revoked(&store, &id) {
+    return false;
+  }
+  let mut i = 0;
+  while i < store.indicators.len() {
+    match store.indicators.get(i) {
+      Some(item) => {
+        if item.id == id.clone() {
+          return item.status != "rejected" && item.status != "expired" && !utc_before(&lower, &item.created) && utc_before(&upper, &item.expires);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}

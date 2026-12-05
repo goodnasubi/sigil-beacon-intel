@@ -1,0 +1,174 @@
+// 秒と小数部を分けて保持し、丸めによる期限延長を避ける。
+
+module beacon.utc
+  targets server
+  trust none
+
+pub struct Utc {
+  seconds: Int,
+  fraction: Bytes,
+}
+
+fn digits(b: &Bytes, start: Int, count: Int) -> Option<Int>
+  intent "固定幅の十進数を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  let mut i = start;
+  while i < start + count {
+    let d = b.get(i).unwrap_or(0) - 48;
+    if d < 0 || d > 9 {
+      return None;
+    }
+    n = n * 10 + d;
+    i = i + 1;
+  }
+  return Some(n);
+}
+
+fn leap(year: Int) -> Bool
+  intent "グレゴリオ暦の閏年"
+  requires none
+  ensures none
+  effects none
+{
+  return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+fn month_days(year: Int, month: Int) -> Int
+  intent "月の日数"
+  requires none
+  ensures none
+  effects none
+{
+  return match month {
+    2 => match leap(year) {
+      true => 29,
+      false => 28,
+    },
+    4 => 30,
+    6 => 30,
+    9 => 30,
+    11 => 30,
+    _ => 31,
+  };
+}
+
+fn leap_adjustment(date: Int, inserted: Bool) -> Option<Int>
+  intent "IERS が公表した正のうるう秒を時刻の比較に反映する"
+  requires none
+  ensures none
+  effects none
+{
+  // IERS Bulletin C の挿入日を UTC の YYYYMMDD で保持する。
+  let dates = "19720630 19721231 19731231 19741231 19751231 19761231 19771231 19781231 19791231 19810630 19820630 19830630 19850630 19871231 19891231 19901231 19920630 19930630 19940630 19951231 19970630 19981231 20051231 20081231 20120630 20150630 20161231".as_bytes();
+  let mut i = 0;
+  let mut elapsed = 0;
+  while i < dates.byte_len() {
+    let insertion = digits(&dates, i, 8)?;
+    if date == insertion {
+      return Some(elapsed);
+    }
+    if date < insertion {
+      if inserted {
+        return None;
+      }
+      return Some(elapsed);
+    }
+    elapsed = elapsed + 1;
+    i = i + 9;
+  }
+  if inserted {
+    return None;
+  }
+  return Some(elapsed);
+}
+
+pub fn parse_utc(s: &String) -> Option<Utc>
+  intent "UTC の RFC 3339 時刻を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n < 20 || b.get(4).unwrap_or(0) != 45 || b.get(7).unwrap_or(0) != 45 || (b.get(10).unwrap_or(0) != 84 && b.get(10).unwrap_or(0) != 116) || b.get(13).unwrap_or(0) != 58 || b.get(16).unwrap_or(0) != 58 {
+    return None;
+  }
+  let year = digits(&b, 0, 4)?;
+  let month = digits(&b, 5, 2)?;
+  let day = digits(&b, 8, 2)?;
+  let hour = digits(&b, 11, 2)?;
+  let minute = digits(&b, 14, 2)?;
+  let second = digits(&b, 17, 2)?;
+  if month < 1 || month > 12 || day < 1 || day > month_days(year, month) || hour > 23 || minute > 59 || second > 60 || (second == 60 && (hour != 23 || minute != 59)) {
+    return None;
+  }
+
+  let mut i = 19;
+  let mut fraction = Bytes.new();
+  if b.get(i).unwrap_or(0) == 46 {
+    i = i + 1;
+    while b.get(i).unwrap_or(0) >= 48 && b.get(i).unwrap_or(0) <= 57 {
+      fraction.push(b.get(i).unwrap_or(0) - 48);
+      i = i + 1;
+    }
+    if fraction.byte_len() == 0 {
+      return None;
+    }
+  }
+  let zone = b.get(i).unwrap_or(0);
+  let utc_z = (zone == 90 || zone == 122) && i + 1 == n;
+  let utc_offset = zone == 43 && i + 6 == n && b.get(i + 1).unwrap_or(0) == 48 && b.get(i + 2).unwrap_or(0) == 48 && b.get(i + 3).unwrap_or(0) == 58 && b.get(i + 4).unwrap_or(0) == 48 && b.get(i + 5).unwrap_or(0) == 48;
+  if !utc_z && !utc_offset {
+    return None;
+  }
+  let leap_seconds = leap_adjustment(year * 10000 + month * 100 + day, second == 60)?;
+  // 0000 年を含む 400 年周期の通算日をエポックからの経過秒に直す。
+  let mut days = year * 365 + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400;
+  let mut m = 1;
+  while m < month {
+    days = days + month_days(year, m);
+    m = m + 1;
+  }
+  let seconds = (days + day - 1 - 719528) * 86400 + hour * 3600 + minute * 60 + second + leap_seconds;
+  return Some(Utc { seconds: seconds, fraction: fraction });
+}
+
+fn fraction_cmp(a: &Bytes, b: &Bytes) -> Int
+  intent "末尾のゼロを補って小数部を比較する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < a.byte_len() || i < b.byte_len() {
+    let diff = a.get(i).unwrap_or(0) - b.get(i).unwrap_or(0);
+    if diff != 0 {
+      return diff;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn utc_before(a: &Utc, b: &Utc) -> Bool
+  intent "a が b より前か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return a.seconds < b.seconds || (a.seconds == b.seconds && fraction_cmp(&a.fraction, &b.fraction) < 0);
+}
+
+pub fn ttl_within(created: &Utc, expires: &Utc, limit: Int) -> Bool
+  intent "正の TTL が上限秒数以内か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let delta = expires.seconds - created.seconds;
+  return utc_before(&created, &expires) && (delta < limit || (delta == limit && fraction_cmp(&expires.fraction, &created.fraction) <= 0));
+}
