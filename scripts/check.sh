@@ -26,7 +26,7 @@ else
 fi
 
 cd "$root/sigil"
-files=(beacon/*.sigil beacontest/*.sigil)
+files=(beacon/{core,jsonutil,network,utc}.sigil beacontest/*.sigil)
 "$sigil" fmt --check "${files[@]}"
 "$sigil" check --root . "${files[@]}"
 

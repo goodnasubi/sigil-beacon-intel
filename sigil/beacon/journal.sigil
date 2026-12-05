@@ -1,0 +1,245 @@
+module beacon.journal
+  targets server
+  trust none
+
+use beacon.distribution.encode_strings;
+use beacon.distribution.strings;
+
+pub struct Record {
+  stored_op: String,
+  stored_id: String,
+  stored_actor: String,
+  stored_lower: String,
+  stored_upper: String,
+  stored_data: String,
+  stored_audience: List<String>,
+}
+
+pub fn record(op: String, id: String, actor: String, lower: String, upper: String, data: String) -> Record
+  intent "追記専用ジャーナルの項目を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Record { stored_op: op, stored_id: id, stored_actor: actor, stored_lower: lower, stored_upper: upper, stored_data: data, stored_audience: List.new() };
+}
+
+impl Record {
+  pub fn with_audience(self: Record, audience: List<String>) -> Record
+    intent "失効記録にその時点の購読先を一緒に保存する"
+    requires none
+    ensures none
+    effects none
+  {
+    return Record { stored_op: self.stored_op, stored_id: self.stored_id, stored_actor: self.stored_actor, stored_lower: self.stored_lower, stored_upper: self.stored_upper, stored_data: self.stored_data, stored_audience: audience };
+  }
+
+  pub fn audience(self: &Record) -> List<String>
+    intent "失効時点の購読先を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_audience.clone();
+  }
+
+  pub fn op(self: &Record) -> String
+    intent "操作名を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_op.clone();
+  }
+
+  pub fn id(self: &Record) -> String
+    intent "指標 ID を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_id.clone();
+  }
+
+  pub fn actor(self: &Record) -> String
+    intent "実行主体を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_actor.clone();
+  }
+
+  pub fn lower(self: &Record) -> String
+    intent "時刻区間の下端を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_lower.clone();
+  }
+
+  pub fn upper(self: &Record) -> String
+    intent "時刻区間の上端を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_upper.clone();
+  }
+
+  pub fn data(self: &Record) -> String
+    intent "操作のデータを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_data.clone();
+  }
+}
+
+pub struct Journal {
+  path: Path,
+  stored_records: List<Record>,
+}
+
+fn entry_path(path: &Path, index: Int) -> Path
+  intent "記録番号から固定幅のファイル名を作る"
+  requires index >= 0
+  ensures none
+  effects none
+{
+  let mut name = Bytes.new();
+  let mut place = 1000000000000000000;
+  while place > 0 {
+    name.push(48 + index / place % 10);
+    place = place / 10;
+  }
+  return path.join(&name.to_string_utf8().unwrap_or(""));
+}
+
+fn decode(bytes: &Bytes) -> Result<Record, String>
+  intent "永続化した一項目を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  let fields = strings(&bytes).ok_or("invalid journal record")?;
+  if fields.len() < 6 || fields.len() > 262 {
+    return Err("invalid journal record");
+  }
+  let mut audience = List.new();
+  let mut i = 6;
+  while i < fields.len() {
+    audience.push(fields.get(i).map(|s| s.clone()).unwrap_or(""));
+    i = i + 1;
+  }
+  let entry = record(fields.get(0).map(|s| s.clone()).unwrap_or(""), fields.get(1).map(|s| s.clone()).unwrap_or(""), fields.get(2).map(|s| s.clone()).unwrap_or(""), fields.get(3).map(|s| s.clone()).unwrap_or(""), fields.get(4).map(|s| s.clone()).unwrap_or(""), fields.get(5).map(|s| s.clone()).unwrap_or(""));
+  return Ok(entry.with_audience(audience));
+}
+
+pub fn read_journal(path: Path) -> Result<Journal, String>
+  intent "保護された状態ディレクトリの連続したジャーナルを読む"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let mut records = List.new();
+  let mut reading = true;
+  while reading {
+    let next = entry_path(&path, records.len());
+    match fs.read_bytes(&next, 1048576) {
+      Ok(bytes) => {
+        records.push(decode(&bytes)?);
+      }
+      Err(err) => {
+        match err {
+          BinaryIoError.Io(io) => {
+            match io {
+              IoError.NotFound(_) => {
+                reading = false;
+              }
+              _ => {
+                return Err("cannot read journal");
+              }
+            }
+          }
+          _ => {
+            return Err("cannot read journal");
+          }
+        }
+      }
+    }
+  }
+  return Ok(Journal { path: path, stored_records: records });
+}
+
+impl Journal {
+  pub fn records(self: &Journal) -> List<Record>
+    intent "記録順の項目を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.stored_records.clone();
+  }
+
+  pub fn contains(self: &Journal, op: &String, id: &String, data: &String) -> Bool
+    intent "同じ ID・メッセージ種別・宛先の記録を探す"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut i = 0;
+    while i < self.stored_records.len() {
+      match self.stored_records.get(i) {
+        Some(entry) => {
+          if entry.op() == op.clone() && entry.id() == id.clone() && entry.data() == data.clone() {
+            return true;
+          }
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+    return false;
+  }
+
+  pub fn append(self: &mut Journal, entry: Record) -> Result<Bool, String>
+    intent "ファイル置換と親ディレクトリ同期で追記を確定する"
+    requires none
+    ensures none
+    effects fs
+  {
+    let mut fields = List.new();
+    fields.push(entry.op());
+    fields.push(entry.id());
+    fields.push(entry.actor());
+    fields.push(entry.lower());
+    fields.push(entry.upper());
+    fields.push(entry.data());
+    let audience = entry.audience();
+    let mut i = 0;
+    while i < audience.len() {
+      fields.push(audience.get(i).map(|s| s.clone()).unwrap_or(""));
+      i = i + 1;
+    }
+    let bytes = encode_strings(&fields).map_err(|e| "cannot encode journal")?;
+    if bytes.byte_len() > 1048576 {
+      return Err("journal entry too large");
+    }
+    let temp = self.path.join(&"journal.tmp");
+    let dest = entry_path(&self.path, self.stored_records.len());
+    let opts = fs.open_options().write(true).create(true).truncate(true).follow_symlinks(false);
+    let mut file = opts.open(&temp).map_err(|e| "cannot open journal staging file")?;
+    file.write_all(&bytes).map_err(|e| "cannot write journal")?;
+    file.sync_all().map_err(|e| "cannot sync journal")?;
+    file.close().map_err(|e| "cannot close journal")?;
+    fs.rename(&temp, &dest).map_err(|e| "cannot replace journal")?;
+    let dir = fs.open_dir(&self.path).map_err(|e| "cannot open state directory")?;
+    dir.sync().map_err(|e| "cannot sync state directory")?;
+    dir.close().map_err(|e| "cannot close state directory")?;
+    self.stored_records.push(entry);
+    return Ok(true);
+  }
+}

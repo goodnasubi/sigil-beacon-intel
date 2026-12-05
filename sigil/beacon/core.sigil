@@ -998,3 +998,17 @@ pub fn revoke_verified(verifier: &mut Verifier, event: &Revocation, actor: &Stri
   }
   return false;
 }
+
+pub fn distribution_fields(verifier: &Verifier, id: &String, lower: &Utc, upper: &Utc) -> Option<(String, String, String)>
+  intent "配布可能な指標の正規化値と検証済みの確からしさ・推奨行動を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let entry = latest(&verifier, &id)?;
+  if utc_before(&lower, &entry.at) || !current(&verifier.candidates, &id, &lower, &upper) {
+    return None;
+  }
+  let item = verified_indicator(&verifier, &id)?;
+  return Some((item.value, item.confidence, item.action));
+}

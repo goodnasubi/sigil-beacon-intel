@@ -1,0 +1,455 @@
+module beacon.cli
+  targets server
+  trust none
+
+use beacon.core.Verifier;
+use beacon.core.admit;
+use beacon.core.distribution_fields;
+use beacon.core.expire;
+use beacon.core.mark_distributed;
+use beacon.core.new_verifier;
+use beacon.core.parse_revocation;
+use beacon.core.parse_safelist;
+use beacon.core.parse_sources;
+use beacon.core.revoke_verified;
+use beacon.core.verify;
+use beacon.distribution.envelope;
+use beacon.distribution.evidence;
+use beacon.distribution.field;
+use beacon.distribution.queue_name;
+use beacon.distribution.strings;
+use beacon.distribution.valid_component;
+use beacon.journal.Journal;
+use beacon.journal.Record;
+use beacon.journal.read_journal;
+use beacon.journal.record;
+use beacon.utc.Utc;
+use beacon.utc.parse_utc;
+use beacon.utc.seconds_later;
+use beacon.utc.utc_before;
+use herald_client.connect;
+
+struct Run {
+  actor: String,
+  lower: String,
+  upper: String,
+  host: String,
+  port: Int,
+  subscribers: Option<List<String>>,
+  started: Int,
+}
+
+fn input(path: &String, limit: Int) -> Result<String, String>
+  intent "上限付きで指定された JSON ファイルを読む"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let bytes = fs.read_bytes(&Path.new(&path), limit).map_err(|e| "cannot read input file")?;
+  return bytes.to_string_utf8().map_err(|e| "input is not UTF-8");
+}
+
+fn bounds(entry: &Record) -> Result<(Utc, Utc), String>
+  intent "時刻区間の順序と UTC 形式を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let lower = parse_utc(&entry.lower()).ok_or("invalid UTC lower bound")?;
+  let upper = parse_utc(&entry.upper()).ok_or("invalid UTC upper bound")?;
+  if utc_before(&upper, &lower) {
+    return Err("inverted UTC interval");
+  }
+  return Ok((lower, upper));
+}
+
+fn apply(verifier: &mut Verifier, entry: &Record) -> Result<String, String>
+  intent "ジャーナルの操作を既存の検証役へ適用する"
+  requires none
+  ensures none
+  effects none
+{
+  let (lower, upper) = bounds(&entry)?;
+  let op = entry.op();
+  let id = entry.id();
+  let actor = entry.actor();
+  let data = entry.data();
+  if op == "ingest" {
+    return Ok(admit(&mut verifier, &data.as_bytes(), &actor, &upper));
+  }
+  if op == "verify" {
+    let mut report = None;
+    if data != "" {
+      report = Some(evidence(&data).ok_or("invalid evidence report")?);
+    }
+    return verify(&mut verifier, &id, &report, &actor, &upper).ok_or("no verifiable candidate");
+  }
+  if op == "revoke" {
+    let revocation = parse_revocation(&data.as_bytes()).map_err(|e| "invalid revocation")?;
+    if revoke_verified(&mut verifier, &revocation, &actor) {
+      return Ok("revoked");
+    }
+    return Ok("already revoked");
+  }
+  if op == "distributed" && mark_distributed(&mut verifier, &id, &actor, &lower, &upper) {
+    return Ok("distributed");
+  }
+  if op == "expired" && expire(&mut verifier, &id, &actor, &lower) {
+    return Ok("expired");
+  }
+  return Err("invalid journal transition");
+}
+
+fn lifecycle(op: &String) -> Bool
+  intent "検証役に再適用する操作か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  return op.clone() == "ingest" || op.clone() == "verify" || op.clone() == "revoke" || op.clone() == "distributed" || op.clone() == "expired";
+}
+
+fn includes(items: &List<String>, desired: &String) -> Bool
+  intent "宛先の重複を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < items.len() {
+    if items.get(i).map(|s| s.clone()).unwrap_or("") == desired.clone() {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn recipients(config: &Run, entries: &List<Record>, id: &String, revoking: Bool) -> List<String>
+  intent "現行の購読部品と以前に指標を投入した可能性のある部品を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut destinations = config.subscribers.clone().unwrap_or(List.new());
+  let mut i = 0;
+  while i < entries.len() {
+    match entries.get(i) {
+      Some(entry) => {
+        if (entry.op() == "attempt-indicator" || (revoking && entry.op() == "attempt-revocation")) && entry.id() == id.clone() && !includes(&destinations, &entry.data()) {
+          destinations.push(entry.data());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return destinations;
+}
+
+fn operation(config: &Run, op: String, id: String, data: String) -> Record
+  intent "今回の実行主体と UTC 区間を付けた操作を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return record(op, id, config.actor.clone(), config.lower.clone(), config.upper.clone(), data);
+}
+
+fn enqueue(config: &Run, component: &String, payload: &String, window: &Option<(Utc, Utc)>) -> Bool
+  intent "herald の TCP 契約で一宛先に即時投入し確認応答を待つ"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  if config.port < 1 || config.port > 65535 || config.host.byte_len() == 0 {
+    return false;
+  }
+  let host = config.host.clone();
+  let port = config.port;
+  let connected = task.timeout(2000, move || connect(&host, port, 2000));
+  match connected {
+    Some(Ok(client)) => {
+      match window {
+        Some((upper, expires)) => {
+          // Recheck after connecting. Round elapsed time up and cover the bounded queue write.
+          let now = clock.monotonic_nanos().unwrap_or(-1);
+          if now < config.started {
+            return false;
+          }
+          let elapsed = (now - config.started) / 1000000000 + 3;
+          if !utc_before(&seconds_later(&upper, elapsed), &expires) {
+            return false;
+          }
+        }
+        None => {}
+      }
+      let mut connection = client;
+      return connection.enqueue(&queue_name(&component), payload.as_bytes(), 0, 3).is_ok();
+    }
+    _ => {
+      return false;
+    }
+  }
+}
+
+fn send(config: &Run, journal: &mut Journal, id: &String, kind: &String, payload: &String, destinations: &List<String>, window: &Option<(Utc, Utc)>) -> Result<Bool, String>
+  intent "宛先ごとに投入し成功を永続化して未確認の宛先のみ再送する"
+  requires none
+  ensures none
+  effects clock, console, fs, net.client, task.spawn, task.suspend
+{
+  let mut complete = true;
+  let sent = match kind.clone() {
+    "indicator" => "sent-indicator",
+    _ => "sent-revocation",
+  };
+  let attempt = match kind.clone() {
+    "indicator" => "attempt-indicator",
+    _ => "attempt-revocation",
+  };
+  let mut i = 0;
+  while i < destinations.len() {
+    let destination = destinations.get(i).map(|s| s.clone()).ok_or("invalid subscriber")?;
+    if !journal.contains(&sent, &id, &destination) {
+      if !journal.contains(&attempt, &id, &destination) {
+        journal.append(operation(&config, attempt.clone(), id.clone(), destination.clone()))?;
+      }
+      if enqueue(&config, &destination, &payload, &window) {
+        journal.append(operation(&config, sent.clone(), id.clone(), destination.clone()))?;
+      } else {
+        console.err(&"queue delivery pending for ".as_bytes().concat(&destination.as_bytes()).to_string_utf8().unwrap_or("queue delivery pending"));
+        complete = false;
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(complete);
+}
+
+fn publish(config: &Run, journal: &mut Journal, verifier: &mut Verifier, revoke_id: &String) -> Result<Bool, String>
+  intent "未達の失効を優先し期限内の検証済み指標だけを配布する"
+  requires none
+  ensures none
+  effects clock, console, fs, net.client, task.spawn, task.suspend
+{
+  let entries = journal.records();
+  let mut complete = true;
+  let mut i = 0;
+  while i < entries.len() {
+    let entry = entries.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
+    if entry.op() == "revoke" && (revoke_id.clone() == "" || entry.id() == revoke_id.clone()) {
+      let message = envelope(&entry.data(), &"revocation", &None).ok_or("cannot encode revocation")?;
+      let mut destinations = recipients(&config, &entries, &entry.id(), true);
+      let audience = entry.audience();
+      let mut j = 0;
+      while j < audience.len() {
+        let component = audience.get(j).map(|s| s.clone()).ok_or("invalid subscriber")?;
+        if !includes(&destinations, &component) {
+          destinations.push(component);
+        }
+        j = j + 1;
+      }
+      if !send(&config, &mut journal, &entry.id(), &"revocation", &message, &destinations, &None)? {
+        complete = false;
+      }
+    }
+    i = i + 1;
+  }
+  if config.subscribers.is_none() {
+    console.err(&"subscriber list unavailable or invalid; retry with BEACON_SUBSCRIBERS");
+    return Ok(false);
+  }
+  if revoke_id.clone() != "" {
+    return Ok(complete);
+  }
+
+  let mut seen = List.new();
+  i = 0;
+  while i < entries.len() {
+    let entry = entries.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
+    if entry.op() == "ingest" && entry.id() != "" && !includes(&seen, &entry.id()) {
+      let id = entry.id();
+      seen.push(id.clone());
+      let event = operation(&config, "distributed", id.clone(), "");
+      let (lower, upper) = bounds(&event)?;
+      if expire(&mut verifier, &id, &config.actor, &lower) {
+        journal.append(operation(&config, "expired", id.clone(), ""))?;
+      }
+      match distribution_fields(&verifier, &id, &lower, &upper) {
+        Some(updates) => {
+          let message = envelope(&entry.data(), &"indicator", &Some(updates)).ok_or("cannot encode indicator")?;
+          let destinations = recipients(&config, &entries, &id, false);
+          let expires_text = field(&entry.data(), &"expires_at").ok_or("missing expiry")?;
+          let expiry = parse_utc(&expires_text).ok_or("invalid expiry")?;
+          if send(&config, &mut journal, &id, &"indicator", &message, &destinations, &Some((upper.clone(), expiry)))? {
+            if mark_distributed(&mut verifier, &id, &config.actor, &lower, &upper) {
+              journal.append(event)?;
+            }
+          } else {
+            complete = false;
+          }
+        }
+        None => {}
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(complete);
+}
+
+fn subscribers() -> Option<List<String>>
+  intent "登録済みの宛先を読みキュー名と件数を検査する"
+  requires none
+  ensures none
+  effects env, fs.read
+{
+  let path = env.get(&"BEACON_SUBSCRIBERS")?;
+  let bytes = input(&path, 65536).ok()?.as_bytes();
+  let components = strings(&bytes)?;
+  if components.len() < 1 || components.len() > 256 {
+    return None;
+  }
+  let mut i = 0;
+  while i < components.len() {
+    let component = components.get(i)?;
+    if !valid_component(&component) {
+      return None;
+    }
+    i = i + 1;
+  }
+  return Some(components);
+}
+
+fn config(op: &String) -> Result<Run, String>
+  intent "実行主体・時刻・購読先とキューの接続先を読む"
+  requires none
+  ensures none
+  effects clock, env, fs.read
+{
+  let started = clock.monotonic_nanos().ok_or("monotonic clock unavailable")?;
+  let actor = env.get(&"BEACON_ACTOR").unwrap_or("");
+  let lower = env.get(&"BEACON_UTC_LOWER").unwrap_or("");
+  let upper = env.get(&"BEACON_UTC_UPPER").unwrap_or("");
+  if actor.byte_len() == 0 || actor.byte_len() > 256 || lower.byte_len() > 128 || upper.byte_len() > 128 {
+    return Err("BEACON_ACTOR and UTC bounds are required");
+  }
+  let mut components = None;
+  if op.clone() == "publish" || op.clone() == "revoke" {
+    components = subscribers();
+  }
+  let host = env.get(&"BEACON_HERALD_HOST").unwrap_or("127.0.0.1");
+  let port = env.get(&"BEACON_HERALD_PORT").unwrap_or("").parse_int().unwrap_or(0);
+  return Ok(Run { actor: actor, lower: lower, upper: upper, host: host, port: port, subscribers: components, started: started });
+}
+
+fn run(op: &String, argument: &String, evidence_path: &String) -> Result<Bool, String>
+  intent "状態を排他し CLI の一操作を実行する"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.client, task.spawn, task.suspend
+{
+  let settings = config(&op)?;
+  let state_dir = Path.new(&env.get(&"BEACON_STATE").ok_or("BEACON_STATE is required")?);
+  let lock_path = state_dir.join(&"lock");
+  let opts = fs.open_options().write(true).create(true).follow_symlinks(false);
+  let lock = opts.open(&lock_path).map_err(|e| "cannot open state lock")?;
+  if !lock.try_lock_exclusive().map_err(|e| "cannot acquire state lock")? {
+    return Err("state is busy; retry the command");
+  }
+  let mut journal = read_journal(state_dir)?;
+  let initial = journal.records();
+  let mut policy = initial.get(0).map(|entry| entry.clone());
+  if policy.is_none() {
+    let safelist = input(&env.get(&"BEACON_SAFELIST").unwrap_or(""), 65536)?;
+    let sources = input(&env.get(&"BEACON_SOURCES").unwrap_or(""), 65536)?;
+    let entry = record("policy", "", "", safelist, sources, "");
+    parse_safelist(&entry.lower().as_bytes()).map_err(|e| "invalid safelist")?;
+    parse_sources(&entry.upper().as_bytes()).map_err(|e| "invalid source allowlist")?;
+    journal.append(entry.clone())?;
+    policy = Some(entry);
+  }
+  let seed = policy.ok_or("missing policy")?;
+  if seed.op() != "policy" {
+    return Err("invalid journal policy");
+  }
+  let safelist = parse_safelist(&seed.lower().as_bytes()).map_err(|e| "invalid safelist")?;
+  let sources = parse_sources(&seed.upper().as_bytes()).map_err(|e| "invalid source allowlist")?;
+  let mut verifier = new_verifier(safelist, sources);
+  let mut i = 1;
+  while i < initial.len() {
+    let entry = initial.get(i).map(|entry| entry.clone()).ok_or("invalid journal index")?;
+    if lifecycle(&entry.op()) {
+      apply(&mut verifier, &entry)?;
+    }
+    i = i + 1;
+  }
+  bounds(&operation(&settings, "", "", ""))?;
+
+  let mut success = true;
+  if op.clone() == "publish" {
+    success = publish(&settings, &mut journal, &mut verifier, &"")?;
+  } else {
+    let mut data = "";
+    let mut id = argument.clone();
+    if op.clone() == "ingest" || op.clone() == "revoke" {
+      data = input(&argument, 16384)?;
+      id = field(&data, &"indicator_id").unwrap_or("");
+    } else {
+      if evidence_path.clone() != "" {
+        data = input(&evidence_path, 65536)?;
+      }
+    }
+    let entry = operation(&settings, op.clone(), id.clone(), data.clone());
+    let status = apply(&mut verifier, &entry)?;
+    if op.clone() == "revoke" {
+      if status == "revoked" {
+        journal.append(entry.with_audience(settings.subscribers.clone().unwrap_or(List.new())))?;
+      }
+    } else {
+      // Rejected submissions remain in the audit history but never become envelope sources.
+      if op.clone() == "ingest" && status != "candidate" {
+        journal.append(operation(&settings, "ingest", "", data))?;
+      } else {
+        journal.append(entry)?;
+      }
+    }
+    console.log(&status);
+    success = status != "rejected";
+    if op.clone() == "revoke" {
+      success = publish(&settings, &mut journal, &mut verifier, &id)?;
+    }
+  }
+  lock.close().map_err(|e| "cannot close state lock")?;
+  return Ok(success);
+}
+
+pub fn main()
+  intent "beacon の CLI を開始し失敗を終了コードで返す"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.client, process, task.spawn, task.suspend
+{
+  let args = env.args();
+  let op = args.get(0).map(|s| s.clone()).unwrap_or("");
+  let argument = args.get(1).map(|s| s.clone()).unwrap_or("");
+  let evidence_path = args.get(2).map(|s| s.clone()).unwrap_or("");
+  let count = args.len();
+  let valid = (op == "publish" && count == 1) || ((op == "ingest" || op == "revoke") && count == 2) || (op == "verify" && (count == 2 || count == 3));
+  if !valid {
+    console.err(&"usage: beacon ingest FILE | verify ID [EVIDENCE] | publish | revoke FILE");
+    process.exit(2);
+  }
+  match run(&op, &argument, &evidence_path) {
+    Ok(true) => {
+      process.exit(0);
+    }
+    Ok(false) => {
+      process.exit(1);
+    }
+    Err(message) => {
+      console.err(&message);
+      process.exit(1);
+    }
+  }
+}
