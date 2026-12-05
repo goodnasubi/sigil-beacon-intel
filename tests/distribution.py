@@ -244,7 +244,7 @@ class DistributionTest(unittest.TestCase):
         tls = "sigil-shield-tls"
         self.write("subscribers", [waf, tls, "tenant-opaque-subscriber"])
         self.environment["BEACON_ACTOR"] = "operator-secret-token"
-        self.environment["BEACON_UTC_UPPER"] = "2026-12-05t10:00:02.12+00:00"
+        self.environment["BEACON_UTC_UPPER"] = "2026-12-05t10:00:02.1+00:00"
 
         def snapshot():
             result = self.invoke("status")
@@ -306,6 +306,10 @@ class DistributionTest(unittest.TestCase):
             self.invoke("verify", "unique-tls-id"),  # Insufficient evidence downgrades to observe.
             self.invoke("verify", "unique-ip-id"),
         ]
+        for operation in operations:
+            for line in operation.stderr.splitlines():
+                self.assertEqual(json.loads(line)["ts"], "2026-12-05T10:00:02.100Z")
+
         self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:03Z"
         self.environment["BEACON_UTC_UPPER"] = "2026-12-05T10:00:04Z"
         self.queue.reject.add(("unique-ip-id", "indicator", "tenant-opaque-subscriber"))

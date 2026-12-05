@@ -64,10 +64,12 @@ fn timestamp(utc: &String) -> String
     i = i + 1;
   }
   out.push(46);
+  let mut in_fraction = bytes.get(19).unwrap_or(0) == 46;
   i = 20;
   while i < 23 {
     let byte = bytes.get(i).unwrap_or(0);
-    if bytes.get(19).unwrap_or(0) == 46 && byte >= 48 && byte <= 57 {
+    in_fraction = in_fraction && byte >= 48 && byte <= 57;
+    if in_fraction {
       out.push(byte);
     } else {
       out.push(48);

@@ -476,6 +476,7 @@ fn run(op: &String, argument: &String, evidence_path: &String) -> Result<Bool, S
         journal.append(operation(&settings, "reject-seer", "", ""))?;
         event(&settings.upper, &"rejected");
         console.log(&"rejected");
+        lock.close().map_err(|e| "cannot close state lock")?;
         return Ok(false);
       }
       id = field(&data, &"indicator_id").unwrap_or("");

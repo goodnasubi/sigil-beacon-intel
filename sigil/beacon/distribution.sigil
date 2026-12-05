@@ -195,7 +195,7 @@ pub fn profile_accepts(component: &String, kind: &String) -> Bool
   effects none
 {
   return match component.clone() {
-    "sigil-aegis-waf" => kind.clone() != "tls_fingerprint",
+    "sigil-aegis-waf" => kind.clone() == "ip" || kind.clone() == "cidr" || kind.clone() == "host" || kind.clone() == "url_pattern",
     "sigil-shield-tls" => kind.clone() == "ip" || kind.clone() == "cidr" || kind.clone() == "tls_fingerprint",
     _ => true,
   };
