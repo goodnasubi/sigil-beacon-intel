@@ -505,6 +505,43 @@ class DistributionTest(unittest.TestCase):
         }
         self.assertEqual(metrics_map["beacon_indicators_ingested_total"], 2)
 
+    def test_stage5_rejected_candidate_id_reuse_blocked_after_prune(self):
+        self.write("subscribers", ["sigil-aegis-waf", "sigil-shield-tls"])
+        # Ingest a high/block host candidate and verify with mismatched evidence so it is rejected.
+        host_ind = json.loads(Path(self.indicator("reuse-1")).read_text(encoding="utf-8"))
+        host_ind["kind"] = "host"
+        host_ind["value"] = "bad.example"
+        host_ind["confidence"] = "high"
+        host_ind["action_hint"] = "block"
+        host_path = self.write("reuse-1-host", host_ind)
+        self.assertIn("candidate", self.beacon("ingest", host_path))
+        bad_evidence = self.write("bad-evidence", {
+            "indicator_id": "other-id",
+            "kind": "host",
+            "value": "other.example",
+            "observations": [],
+            "cases": [],
+        })
+        res_verify = self.invoke("verify", "reuse-1", bad_evidence, expected=1)
+        self.assertIn("rejected", res_verify.stdout)
+
+        # Reusing the same ID with an IP payload must be rejected even after ingest pruning.
+        ip_ind = json.loads(Path(self.indicator("reuse-1")).read_text(encoding="utf-8"))
+        ip_ind["kind"] = "ip"
+        ip_ind["value"] = "198.51.100.77"
+        ip_ind["confidence"] = "low"
+        ip_ind["action_hint"] = "observe"
+        ip_path = self.write("reuse-1-ip", ip_ind)
+        res_reuse = self.invoke("ingest", ip_path, expected=1)
+        self.assertIn("rejected", res_reuse.stdout)
+
+        # Verification must fail and publish must not deliver any mixed envelope.
+        self.invoke("verify", "reuse-1", expected=1)
+        self.environment["BEACON_UTC_LOWER"] = "2026-12-05T10:00:02Z"
+        self.beacon("publish")
+        self.assertEqual(self.queue.jobs.get("sigil-aegis-waf", []), [])
+        self.assertEqual(self.queue.jobs.get("sigil-shield-tls", []), [])
+
 
 if __name__ == "__main__":
     BEACON = str(Path(sys.argv.pop(1)).resolve())

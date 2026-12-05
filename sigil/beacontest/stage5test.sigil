@@ -9,6 +9,7 @@ use beacon.core.Indicator;
 use beacon.core.Safelist;
 use beacon.core.Sources;
 use beacon.core.admit;
+use beacon.core.evidence_report;
 use beacon.core.mark_distributed;
 use beacon.core.merge;
 use beacon.core.new_store_with_limits;
@@ -420,6 +421,33 @@ fn test_store_bounds_and_pruning(safelist: &Safelist, sources: &Sources) -> Resu
   let s2 = summarize(&verifier, &t_prune, &t_prune);
   if s2.ingested != 2 || s2.verified != 1 || s2.active != 0 || s2.pending != 1 {
     return Err(323);
+  }
+
+  // 却下された候補が回収された後でも、同じ ID の別ペイロード再利用は Conflict で拒否され検証も通らない
+  let rej_host = "{\"schema_version\":\"v1\",\"indicator_id\":\"rej-reuse-2\",\"kind\":\"host\",\"value\":\"bad2.example\",\"source_component\":\"sigix\",\"observed_at\":\"2026-12-05T00:00:00Z\",\"confidence\":\"high\",\"action_hint\":\"block\",\"created_at\":\"2026-12-05T00:00:00Z\",\"expires_at\":\"2026-12-05T02:00:00Z\",\"evidence_ref\":\"ev-1\",\"status\":\"candidate\"}".as_bytes();
+  if admit(&mut verifier, &rej_host, &"op", &t0) != "candidate" {
+    return Err(325);
+  }
+  let bad_report = Some(evidence_report("other-id", "host", "other.example", List.new(), List.new()));
+  match verify(&mut verifier, &"rej-reuse-2", &bad_report, &"op", &t0) {
+    Some(status) => {
+      if status != "rejected" {
+        return Err(326);
+      }
+    }
+    None => {
+      return Err(327);
+    }
+  }
+  if prune_expired_candidates(&mut verifier, &t0) != 1 {
+    return Err(328);
+  }
+  // 回収後に同じ ID で IP 候補を再提出しても拒否され、verify も None のまま
+  if admit(&mut verifier, &make_indicator(&"rej-reuse-2", &"ip", &"198.51.100.99", &"2026-12-05T02:00:00Z"), &"op", &t1) != "rejected" {
+    return Err(329);
+  }
+  if verify(&mut verifier, &"rej-reuse-2", &None, &"op", &t1).is_some() {
+    return Err(330);
   }
   return Ok(0);
 }

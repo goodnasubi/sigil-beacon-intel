@@ -869,6 +869,27 @@ pub fn admit(verifier: &mut Verifier, data: &Bytes, actor: &String, at: &Utc) ->
   };
 }
 
+fn has_indicator(store: &Store, id: &String) -> Bool
+  intent "指定 ID の指標が現在保持領域に存在するか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < store.indicators.len() {
+    match store.indicators.get(i) {
+      Some(existing) => {
+        if existing.id == id.clone() {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
 fn admit_candidate(verifier: &mut Verifier, item: Indicator, actor: &String, at: &Utc) -> String
   intent "候補状態だけを登録して状態の持ち込みを拒否する"
   requires none
@@ -879,6 +900,9 @@ fn admit_candidate(verifier: &mut Verifier, item: Indicator, actor: &String, at:
     return append_audit(&mut verifier, &"", &actor, &at, "rejected", AuditReason.NonCandidate);
   }
   let id = item.id.clone();
+  if !revoked(&verifier.candidates, &id) && !has_indicator(&verifier.candidates, &id) && latest(&verifier, &id).is_some() {
+    return append_audit(&mut verifier, &"", &actor, &at, "rejected", AuditReason.GateA(JsonError.Conflict));
+  }
   match merge(&mut verifier.candidates, item) {
     Ok(true) => {
       verifier.candidate_states.push("candidate");
