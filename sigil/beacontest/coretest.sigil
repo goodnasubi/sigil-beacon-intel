@@ -1,0 +1,276 @@
+// 成功は 0、失敗は最初に失敗した試験番号。
+
+module beacontest.coretest
+  targets server
+  trust none
+
+use beacon.core.Safelist;
+use beacon.core.Sources;
+use beacon.core.current;
+use beacon.core.merge;
+use beacon.core.new_store;
+use beacon.core.normalized_value;
+use beacon.core.parse_batch;
+use beacon.core.parse_indicator;
+use beacon.core.parse_revocation;
+use beacon.core.parse_safelist;
+use beacon.core.parse_sources;
+use beacon.core.revoke;
+use beacon.jsonutil.JsonError;
+use beacon.utc.parse_utc;
+use beacon.utc.ttl_within;
+
+fn sample(kind: &String, value: &String, more: &String) -> Bytes
+  intent "指標の共通フィールドを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let a = "{\"schema_version\":\"v1\",\"indicator_id\":\"sample_1\",\"kind\":\"".as_bytes();
+  let b = a.concat(&kind.as_bytes()).concat(&"\",\"value\":\"".as_bytes());
+  let c = b.concat(&value.as_bytes()).concat(&"\",\"source_component\":\"sigix\",\"observed_at\":\"2026-12-04T23:50:00Z\",\"created_at\":\"2026-12-05T00:00:00Z\",\"evidence_ref\":\"log-1\",\"status\":\"distributed\",".as_bytes());
+  return c.concat(&more.as_bytes()).concat(&"}".as_bytes());
+}
+
+fn fields() -> String
+  intent "期限が上限ちょうどの観測指標"
+  requires none
+  ensures none
+  effects none
+{
+  return "\"confidence\":\"low\",\"action_hint\":\"observe\",\"expires_at\":\"2026-12-06T00:00:00Z\"";
+}
+
+fn error_code(err: &JsonError) -> Int
+  intent "エラー種別を比較できる番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match err {
+    JsonError.TooLarge => 1,
+    JsonError.BadJson => 2,
+    JsonError.BadVersion => 3,
+    JsonError.BadSchema => 4,
+    JsonError.BadValue => 5,
+    JsonError.InvalidTime => 6,
+    JsonError.ExcessiveCidr => 7,
+    JsonError.DisallowedSource => 8,
+    JsonError.Protected => 9,
+    JsonError.InvalidConfidence => 10,
+    JsonError.InvalidTtl => 11,
+    JsonError.Conflict => 12,
+  };
+}
+
+fn rejection(data: &Bytes, safelist: &Safelist, sources: &Sources) -> Int
+  intent "指標の拒否理由を得る"
+  requires none
+  ensures none
+  effects none
+{
+  return match parse_indicator(&data, &safelist, &sources) {
+    Ok(_) => 0,
+    Err(e) => error_code(&e),
+  };
+}
+
+fn padded(data: &Bytes, limit: Int) -> Bytes
+  intent "JSON の後ろを空白で埋め入力バイト数を調整する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = data.clone();
+  while out.byte_len() < limit {
+    out.push(32);
+  }
+  return out;
+}
+
+fn negatives(safelist: &Safelist, sources: &Sources) -> Result<Int, Int>
+  intent "Issue で指定された否定例と保護表照合を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if rejection(&sample(&"ip", &"198.51.100.1", &"\"confidence\":\"low\",\"action_hint\":\"observe\""), &safelist, &sources) != 4 {
+    return Err(101);
+  }
+  if rejection(&sample(&"ip", &"198.51.100.1", &"\"confidence\":\"low\",\"action_hint\":\"observe\",\"expires_at\":\"2026-12-06T00:00:00.000000001Z\""), &safelist, &sources) != 11 {
+    return Err(102);
+  }
+  if rejection(&sample(&"cidr", &"198.51.0.0/16", &fields()), &safelist, &sources) != 7 {
+    return Err(103);
+  }
+  if rejection(&sample(&"cidr", &"2001:db8::/47", &fields()), &safelist, &sources) != 7 {
+    return Err(104);
+  }
+  if rejection(&sample(&"cidr", &"192.0.2.19/24", &fields()), &safelist, &sources) != 9 {
+    return Err(105);
+  }
+  if rejection(&sample(&"ip", &"::ffff:192.0.2.50", &fields()), &safelist, &sources) != 9 {
+    return Err(106);
+  }
+  if rejection(&sample(&"host", &"ADMIN.Example.", &fields()), &safelist, &sources) != 9 {
+    return Err(107);
+  }
+  if rejection(&sample(&"ip", &"2001:0DB8:0:0:0:0:0:F", &fields()), &safelist, &sources) != 9 {
+    return Err(108);
+  }
+  if rejection(&sample(&"ip", &"198.51.100.1", &"\"confidence\":\"low\",\"action_hint\":\"observe\",\"expires_at\":\"2026-12-06T00:00:00Z\",\"unknown\":true"), &safelist, &sources) != 4 {
+    return Err(109);
+  }
+  let good = sample(&"ip", &"198.51.100.1", &fields());
+  if rejection(&padded(&good, 16385), &safelist, &sources) != 1 {
+    return Err(110);
+  }
+  if rejection(&sample(&"ip", &"198.51.100.1", &"\"confidence\":\"medium\",\"action_hint\":\"block\",\"expires_at\":\"2026-12-06T00:00:00Z\""), &safelist, &sources) != 10 {
+    return Err(111);
+  }
+  let empty = parse_sources(&"{\"schema_version\":\"v1\",\"sources\":[]}".as_bytes()).map_err(|e| 112)?;
+  if rejection(&good, &safelist, &empty) != 8 {
+    return Err(113);
+  }
+  if rejection(&sample(&"ip", &"198.51.100.1", &"\"confidence\":\"low\",\"action_hint\":\"observe\",\"expires_at\":\"\""), &safelist, &sources) != 6 {
+    return Err(114);
+  }
+  return Ok(0);
+}
+
+fn limits(safelist: &Safelist, sources: &Sources) -> Result<Int, Int>
+  intent "各入力バイト上限とバッチ境界を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let table = "{\"schema_version\":\"v1\",\"entries\":[]}".as_bytes();
+  let source_table = "{\"schema_version\":\"v1\",\"sources\":[]}".as_bytes();
+  match parse_safelist(&padded(&table, 65537)) {
+    Ok(_) => {
+      return Err(201);
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return Err(202);
+      }
+    }
+  }
+  match parse_sources(&padded(&source_table, 65537)) {
+    Ok(_) => {
+      return Err(203);
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return Err(204);
+      }
+    }
+  }
+  let good = sample(&"ip", &"198.51.100.1", &fields());
+  let boundary = parse_indicator(&padded(&good, 16384), &safelist, &sources).map_err(|e| 205)?;
+  if normalized_value(&boundary) != "198.51.100.1" {
+    return Err(206);
+  }
+  let mut batch = List.new();
+  while batch.len() < 257 {
+    batch.push(good.clone());
+  }
+  match parse_batch(&batch, &safelist, &sources) {
+    Ok(_) => {
+      return Err(207);
+    }
+    Err(e) => {
+      if error_code(&e) != 1 {
+        return Err(208);
+      }
+    }
+  }
+  let mut valid = List.new();
+  valid.push(good);
+  let items = parse_batch(&valid, &safelist, &sources).map_err(|e| 209)?;
+  if items.len() != 1 {
+    return Err(210);
+  }
+  return Ok(0);
+}
+
+fn lifecycle(safelist: &Safelist, sources: &Sources) -> Result<Int, Int>
+  intent "正規化後の冪等性、ID 衝突、期限境界、順不同の失効を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let id = "sample_1";
+  let good = sample(&"cidr", &"198.51.100.127/24", &fields());
+  let equivalent = sample(&"cidr", &"::FFFF:198.51.100.31/120", &fields());
+  let original = parse_indicator(&good, &safelist, &sources).map_err(|e| 301)?;
+  let retry = parse_indicator(&equivalent, &safelist, &sources).map_err(|e| 302)?;
+  if normalized_value(&original) != "198.51.100.0/24" || normalized_value(&retry) != normalized_value(&original) {
+    return Err(303);
+  }
+  let mut store = new_store();
+  if !merge(&mut store, original).map_err(|e| 304)? || merge(&mut store, retry).map_err(|e| 305)? {
+    return Err(306);
+  }
+  let changed = parse_indicator(&sample(&"cidr", &"198.51.101.16/24", &fields()), &safelist, &sources).map_err(|e| 307)?;
+  match merge(&mut store, changed) {
+    Ok(_) => {
+      return Err(308);
+    }
+    Err(e) => {
+      if error_code(&e) != 12 {
+        return Err(309);
+      }
+    }
+  }
+  let lower = parse_utc(&"2026-12-05T23:59:59.9999999999Z").ok_or(310)?;
+  let upper = parse_utc(&"2026-12-06T00:00:00+00:00").ok_or(311)?;
+  if !current(&store, &id, &lower, &lower) || current(&store, &id, &lower, &upper) {
+    return Err(312);
+  }
+  let rev = parse_revocation(&"{\"indicator_id\":\"sample_1\",\"revoked_at\":\"2026-12-05T01:00:00Z\",\"reason\":\"false positive\"}".as_bytes()).map_err(|e| 313)?;
+  if !revoke(&mut store, &rev) || revoke(&mut store, &rev) || current(&store, &id, &lower, &lower) {
+    return Err(314);
+  }
+  let mut reordered = new_store();
+  if !revoke(&mut reordered, &rev) {
+    return Err(315);
+  }
+  let late = parse_indicator(&good, &safelist, &sources).map_err(|e| 316)?;
+  if merge(&mut reordered, late).map_err(|e| 317)? || current(&reordered, &id, &lower, &lower) {
+    return Err(318);
+  }
+  let before_leap = parse_utc(&"2016-12-31T23:59:59Z").ok_or(319)?;
+  let leap_second = parse_utc(&"2016-12-31T23:59:60Z").ok_or(320)?;
+  let after_leap = parse_utc(&"2017-01-01T00:00:00Z").ok_or(321)?;
+  if !ttl_within(&before_leap, &leap_second, 1) || !ttl_within(&leap_second, &after_leap, 1) || ttl_within(&before_leap, &after_leap, 1) {
+    return Err(322);
+  }
+  return Ok(0);
+}
+
+fn cases() -> Result<Int, Int>
+  intent "段 1 の試験を順に実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let safelist = parse_safelist(&"{\"schema_version\":\"v1\",\"entries\":[{\"kind\":\"ip\",\"value\":\"192.0.2.50\"},{\"kind\":\"cidr\",\"value\":\"2001:db8::/64\"},{\"kind\":\"host\",\"value\":\"admin.example\"}]}".as_bytes()).map_err(|e| 1)?;
+  let sources = parse_sources(&"{\"schema_version\":\"v1\",\"sources\":[\"sigix\"]}".as_bytes()).map_err(|e| 2)?;
+  let a = negatives(&safelist, &sources)?;
+  let b = limits(&safelist, &sources)?;
+  let c = lifecycle(&safelist, &sources)?;
+  return Ok(a + b + c);
+}
+
+pub fn run() -> Int
+  intent "評価器とネイティブで同じ試験を動かす"
+  requires none
+  ensures none
+  effects none
+{
+  return match cases() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}

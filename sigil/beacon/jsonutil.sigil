@@ -1,0 +1,169 @@
+// JSON 解析・文字列検査・JSON 文字列エスケープの共通部品。入出力を持たない純粋な部品。
+
+module beacon.jsonutil
+  targets server
+  trust none
+
+pub enum JsonError {
+  TooLarge,
+  BadJson,
+  BadVersion,
+  BadSchema,
+  BadValue,
+  InvalidTime,
+  ExcessiveCidr,
+  DisallowedSource,
+  Protected,
+  InvalidConfidence,
+  InvalidTtl,
+  Conflict,
+}
+
+pub fn parse_json(data: &Bytes, limit: Int) -> Result<JsonValue, JsonError>
+  intent "サイズ上限を調べてから JSON を解析する"
+  requires limit > 0
+  ensures none
+  effects none
+{
+  if data.byte_len() > limit {
+    return Err(JsonError.TooLarge);
+  }
+  return json.parse(&data).map_err(|e| JsonError.BadJson);
+}
+
+pub fn node_at(nodes: &List<JsonNode>, idx: Int) -> Option<JsonNode>
+  intent "ノード表の idx 番目のノードを返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match nodes.get(idx) {
+    Some(n) => Some(n.clone()),
+    None => None,
+  };
+}
+
+pub fn object_fields(nodes: &List<JsonNode>, idx: Int) -> Option<List<JsonField>>
+  intent "idx 番目のノードがオブジェクトならそのフィールド一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&nodes, idx) {
+    Some(n) => match n {
+      JsonNode.Object(f) => Some(f),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn array_items(nodes: &List<JsonNode>, idx: Int) -> Option<List<Int>>
+  intent "idx 番目のノードが配列ならその要素インデックス一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&nodes, idx) {
+    Some(n) => match n {
+      JsonNode.Array(items) => Some(items),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn string_at(nodes: &List<JsonNode>, idx: Int) -> Option<String>
+  intent "idx 番目のノードが文字列ならその値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&nodes, idx) {
+    Some(n) => match n {
+      JsonNode.Str(s) => Some(s),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn child(fields: &List<JsonField>, key: &String) -> Option<Int>
+  intent "オブジェクトの key に対応する子ノード番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(f) => {
+        if f.name() == key.clone() {
+          return Some(f.index() + 0);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn str_field(nodes: &List<JsonNode>, fields: &List<JsonField>, key: &String) -> Option<String>
+  intent "オブジェクトの key の文字列値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key)?;
+  return string_at(&nodes, idx);
+}
+
+pub fn keys_exactly(fields: &List<JsonField>, expected: &String) -> Bool
+  intent "オブジェクトのキー集合がコンマ区切りの期待一覧と過不足なく一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let want = expected.as_bytes();
+  let mut names = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i <= want.byte_len() {
+    let c = match i < want.byte_len() {
+      true => want.get(i).unwrap_or(44),
+      false => 44,
+    };
+    if c == 44 {
+      names.push(cur.to_string_utf8().unwrap_or(""));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  if fields.len() != names.len() {
+    return false;
+  }
+  let mut k = 0;
+  while k < names.len() {
+    let mut found = false;
+    let mut j = 0;
+    while j < fields.len() {
+      match fields.get(j) {
+        Some(f) => {
+          if f.name() == names.get(k).map(|s| s.clone()).unwrap_or("") {
+            found = true;
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    if !found {
+      return false;
+    }
+    k = k + 1;
+  }
+  return true;
+}

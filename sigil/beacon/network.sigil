@@ -1,0 +1,361 @@
+// IPv4 は IPv4-mapped IPv6 と同じ 128 ビット空間で照合する。
+
+module beacon.network
+  targets server
+  trust none
+
+pub struct Network {
+  address: Bytes,
+  prefix: Int,
+}
+
+fn decimal(b: &Bytes, start: Int, end: Int, max: Int) -> Option<Int>
+  intent "桁幅を制限した十進数を読む"
+  requires none
+  ensures none
+  effects none
+{
+  if end <= start || end - start > 3 || (end - start > 1 && b.get(start).unwrap_or(0) == 48) {
+    return None;
+  }
+  let mut n = 0;
+  let mut i = start;
+  while i < end {
+    let d = b.get(i).unwrap_or(0) - 48;
+    if d < 0 || d > 9 {
+      return None;
+    }
+    n = n * 10 + d;
+    i = i + 1;
+  }
+  if n > max {
+    return None;
+  }
+  return Some(n);
+}
+
+fn ipv4(b: &Bytes, start: Int, end: Int) -> Option<Bytes>
+  intent "IPv4 の四つのオクテットを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut from = start;
+  let mut i = start;
+  while i <= end {
+    if i == end || b.get(i).unwrap_or(0) == 46 {
+      let octet = decimal(&b, from, i, 255)?;
+      out.push(octet);
+      from = i + 1;
+    }
+    i = i + 1;
+  }
+  if out.byte_len() != 4 {
+    return None;
+  }
+  return Some(out);
+}
+
+pub fn ascii_lower(c: Int) -> Int
+  intent "ASCII の英大文字を小文字にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match c >= 65 && c <= 90 {
+    true => c + 32,
+    false => c,
+  };
+}
+
+pub fn hex_digit(c: Int) -> Int
+  intent "十六進数字の値を返し、それ以外は負数にする"
+  requires none
+  ensures none
+  effects none
+{
+  let lower = ascii_lower(c);
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if lower >= 97 && lower <= 102 {
+    return lower - 87;
+  }
+  return 0 - 1;
+}
+
+fn hex_char(n: Int) -> Int
+  intent "十六進数字を小文字で表示する"
+  requires none
+  ensures none
+  effects none
+{
+  return match n < 10 {
+    true => n + 48,
+    false => n + 87,
+  };
+}
+
+fn groups(b: &Bytes, start: Int, end: Int, dotted_tail: Bool) -> Option<Bytes>
+  intent "IPv6 の片側のグループを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut from = start;
+  while from < end {
+    let mut i = from;
+    let mut value = 0;
+    while i < end && i - from < 4 && hex_digit(b.get(i).unwrap_or(0)) >= 0 {
+      value = value * 16 + hex_digit(b.get(i).unwrap_or(0));
+      i = i + 1;
+    }
+    if i < end && b.get(i).unwrap_or(0) != 58 {
+      if !dotted_tail {
+        return None;
+      }
+      let tail = ipv4(&b, from, end)?;
+      let mut j = 0;
+      while j < 4 {
+        out.push(tail.get(j).unwrap_or(0));
+        j = j + 1;
+      }
+      return Some(out);
+    }
+    if i == from || i + 1 == end {
+      return None;
+    }
+    out.push(value / 256);
+    out.push(value % 256);
+    from = i + 1;
+  }
+  return Some(out);
+}
+
+fn ipv6(b: &Bytes, end: Int) -> Option<Bytes>
+  intent "圧縮表記を含む IPv6 を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut split = 0 - 1;
+  let mut i = 0;
+  while i + 1 < end {
+    if b.get(i).unwrap_or(0) == 58 && b.get(i + 1).unwrap_or(0) == 58 {
+      if split >= 0 {
+        return None;
+      }
+      split = i;
+    }
+    i = i + 1;
+  }
+  if split < 0 {
+    let out = groups(&b, 0, end, true)?;
+    if out.byte_len() != 16 {
+      return None;
+    }
+    return Some(out);
+  }
+  let mut out = groups(&b, 0, split, false)?;
+  let right = groups(&b, split + 2, end, true)?;
+  if out.byte_len() + right.byte_len() >= 16 {
+    return None;
+  }
+  while out.byte_len() + right.byte_len() < 16 {
+    out.push(0);
+  }
+  i = 0;
+  while i < right.byte_len() {
+    out.push(right.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return Some(out);
+}
+
+fn mapped(b: &Bytes) -> Bool
+  intent "IPv4-mapped IPv6 のプレフィックスを検出する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < 10 {
+    if b.get(i).unwrap_or(1) != 0 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return b.get(10).unwrap_or(0) == 255 && b.get(11).unwrap_or(0) == 255;
+}
+
+fn mask(octet: Int, bits: Int) -> Int
+  intent "上位 bits ビットを残す"
+  requires none
+  ensures none
+  effects none
+{
+  if bits >= 8 {
+    return octet;
+  }
+  if bits <= 0 {
+    return 0;
+  }
+  let mut step = 1;
+  let mut i = bits;
+  while i < 8 {
+    step = step * 2;
+    i = i + 1;
+  }
+  return octet / step * step;
+}
+
+pub fn parse_network(s: &String, cidr: Bool) -> Option<Network>
+  intent "アドレスまたは CIDR をネットワークに正規化する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let n = b.byte_len();
+  if n == 0 || n > 49 {
+    return None;
+  }
+  let mut end = 0;
+  let mut colon = false;
+  while end < n && b.get(end).unwrap_or(0) != 47 {
+    colon = colon || b.get(end).unwrap_or(0) == 58;
+    end = end + 1;
+  }
+  if cidr != (end < n) {
+    return None;
+  }
+  let mut prefix = 128;
+  let mut address = Bytes.new();
+  if colon {
+    address = ipv6(&b, end)?;
+    if cidr {
+      prefix = decimal(&b, end + 1, n, 128)?;
+    }
+  } else {
+    let v4 = ipv4(&b, 0, end)?;
+    if cidr {
+      prefix = 96 + decimal(&b, end + 1, n, 32)?;
+    }
+    while address.byte_len() < 10 {
+      address.push(0);
+    }
+    address.push(255);
+    address.push(255);
+    let mut j = 0;
+    while j < 4 {
+      address.push(v4.get(j).unwrap_or(0));
+      j = j + 1;
+    }
+  }
+  let mut masked = Bytes.new();
+  let mut i = 0;
+  while i < 16 {
+    masked.push(mask(address.get(i).unwrap_or(0), prefix - i * 8));
+    i = i + 1;
+  }
+  return Some(Network { address: masked, prefix: prefix });
+}
+
+fn mapped_space(network: &Network) -> Bool
+  intent "IPv4-mapped 空間を含むか調べる"
+  requires none
+  ensures none
+  effects none
+{
+  let mapped_net = parse_network(&"0.0.0.0/0", true);
+  return match mapped_net {
+    Some(v4) => overlaps(&network, &v4),
+    None => true,
+  };
+}
+
+pub fn wide(network: &Network) -> Bool
+  intent "指標の最小プレフィックス長を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  return network.prefix < 48 || (network.prefix < 120 && mapped_space(&network));
+}
+
+pub fn overlaps(a: &Network, b: &Network) -> Bool
+  intent "共通の先頭ビットにより包含を双方向に判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let common = match a.prefix < b.prefix {
+    true => a.prefix,
+    false => b.prefix,
+  };
+  let mut i = 0;
+  while i * 8 < common {
+    let count = common - i * 8;
+    if mask(a.address.get(i).unwrap_or(0), count) != mask(b.address.get(i).unwrap_or(0), count) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn append_decimal(out: &mut Bytes, n: Int)
+  intent "0 から 255 の整数を十進表記で追記する"
+  requires none
+  ensures none
+  effects none
+{
+  if n >= 100 {
+    out.push(48 + n / 100);
+  }
+  if n >= 10 {
+    out.push(48 + n / 10 % 10);
+  }
+  out.push(48 + n % 10);
+}
+
+pub fn network_text(network: &Network, cidr: Bool) -> String
+  intent "同じネットワークを常に同じ文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let v4 = mapped(&network.address);
+  let mut i = match v4 {
+    true => 12,
+    false => 0,
+  };
+  while i < 16 {
+    let octet = network.address.get(i).unwrap_or(0);
+    if v4 {
+      append_decimal(&mut out, octet);
+      if i < 15 {
+        out.push(46);
+      }
+    } else {
+      out.push(hex_char(octet / 16));
+      out.push(hex_char(octet % 16));
+      if i % 2 == 1 && i < 15 {
+        out.push(58);
+      }
+    }
+    i = i + 1;
+  }
+  if cidr {
+    out.push(47);
+    let bits = match v4 {
+      true => network.prefix - 96,
+      false => network.prefix,
+    };
+    append_decimal(&mut out, bits);
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
