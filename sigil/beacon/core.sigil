@@ -602,3 +602,399 @@ pub fn current(store: &Store, id: &String, lower: &Utc, upper: &Utc) -> Bool
   }
   return false;
 }
+
+// ADR 0078 決定 7 段 2。判定と状態変更を同じ履歴に記録する。
+
+enum Verdict {
+  Passed,
+  Insufficient,
+  InvalidEvidence,
+  FalsePositive,
+}
+
+pub struct Observation {
+  source: String,
+  reference: String,
+  log_id: String,
+}
+
+pub struct PatternCase {
+  expected_match: Bool,
+  matched: Bool,
+}
+
+pub struct Evidence {
+  indicator_id: String,
+  kind: String,
+  value: String,
+  observations: List<Observation>,
+  cases: List<PatternCase>,
+}
+
+pub fn observation(source: String, reference: String, log_id: String) -> Observation
+  intent "出所と参照を持つ再現ログを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  return Observation { source: source, reference: reference, log_id: log_id };
+}
+
+pub fn pattern_case(expected_match: Bool, matched: Bool) -> PatternCase
+  intent "隔離した検証ケースの期待値と検知結果を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  return PatternCase { expected_match: expected_match, matched: matched };
+}
+
+pub fn evidence_report(indicator_id: String, kind: String, value: String, observations: List<Observation>, cases: List<PatternCase>) -> Evidence
+  intent "正規化済みの候補と裏付け結果を結び付ける"
+  requires none
+  ensures none
+  effects none
+{
+  return Evidence { indicator_id: indicator_id, kind: kind, value: value, observations: observations, cases: cases };
+}
+
+pub enum AuditReason {
+  GateA(JsonError),
+  NonCandidate,
+  Accepted,
+  Verified,
+  Downgraded,
+  InvalidEvidence,
+  FalsePositive,
+  Distributed,
+  Revoked,
+  Expired,
+}
+
+pub struct AuditEntry {
+  id: String,
+  actor: String,
+  at: Utc,
+  status: String,
+  reason: AuditReason,
+}
+
+pub struct Verifier {
+  candidates: Store,
+  sources: Sources,
+  safelist: Safelist,
+  audit: List<AuditEntry>,
+}
+
+pub fn new_verifier(safelist: Safelist, sources: Sources) -> Verifier
+  intent "検証役を保護表と出所許可表で初期化する"
+  requires none
+  ensures none
+  effects none
+{
+  return Verifier { candidates: new_store(), sources: sources, safelist: safelist, audit: List.new() };
+}
+
+pub fn audit_entry(verifier: &Verifier, index: Int) -> Option<AuditEntry>
+  intent "監査記録を追記順に読み出す"
+  requires none
+  ensures none
+  effects none
+{
+  return verifier.audit.get(index).map(|entry| entry.clone());
+}
+
+fn append_audit(verifier: &mut Verifier, id: &String, actor: &String, at: &Utc, status: String, reason: AuditReason) -> String
+  intent "実行主体と時刻を伴う判定を追記する"
+  requires none
+  ensures none
+  effects none
+{
+  verifier.audit.push(AuditEntry { id: id.clone(), actor: actor.clone(), at: at.clone(), status: status.clone(), reason: reason });
+  return status;
+}
+
+fn latest(verifier: &Verifier, id: &String) -> Option<AuditEntry>
+  intent "指標の最新の状態遷移を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = verifier.audit.len();
+  while i > 0 {
+    i = i - 1;
+    match verifier.audit.get(i) {
+      Some(entry) => {
+        if entry.id == id.clone() {
+          return Some(entry.clone());
+        }
+      }
+      None => {}
+    }
+  }
+  return None;
+}
+
+pub fn admit(verifier: &mut Verifier, data: &Bytes, actor: &String, at: &Utc) -> String
+  intent "関門 A を通し候補を冪等に登録する"
+  requires none
+  ensures none
+  effects none
+{
+  let parsed = parse_indicator(&data, &verifier.safelist, &verifier.sources);
+  return match parsed {
+    Ok(item) => admit_candidate(&mut verifier, item, &actor, &at),
+    Err(error) => append_audit(&mut verifier, &"", &actor, &at, "rejected", AuditReason.GateA(error)),
+  };
+}
+
+fn admit_candidate(verifier: &mut Verifier, item: Indicator, actor: &String, at: &Utc) -> String
+  intent "候補状態だけを登録して状態の持ち込みを拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  if item.status != "candidate" {
+    return append_audit(&mut verifier, &"", &actor, &at, "rejected", AuditReason.NonCandidate);
+  }
+  let id = item.id.clone();
+  return match merge(&mut verifier.candidates, item) {
+    Ok(true) => append_audit(&mut verifier, &id, &actor, &at, "candidate", AuditReason.Accepted),
+    Ok(false) => latest(&verifier, &id).map(|entry| entry.status.clone()).unwrap_or("revoked"),
+    Err(error) => append_audit(&mut verifier, &"", &actor, &at, "rejected", AuditReason.GateA(error)),
+  };
+}
+
+fn pattern_verdict(cases: &List<PatternCase>) -> Verdict
+  intent "隔離した検証ケースで正常通信の誤検知と検知漏れを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut positive = false;
+  let mut negative = false;
+  let mut missed = false;
+  let mut i = 0;
+  while i < cases.len() {
+    match cases.get(i) {
+      Some(sample) => {
+        if sample.expected_match {
+          positive = true;
+          missed = missed || !sample.matched;
+        } else {
+          if sample.matched {
+            return Verdict.FalsePositive;
+          }
+          negative = true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if positive && negative && !missed {
+    return Verdict.Passed;
+  }
+  return Verdict.Insufficient;
+}
+
+fn observation_verdict(item: &Indicator, sources: &Sources, observations: &List<Observation>) -> Verdict
+  intent "独立した許可済み部品の一致または異なる再現ログ二件を確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut independent = false;
+  let mut first_log = "";
+  let mut repeated = false;
+  let mut i = 0;
+  while i < observations.len() {
+    match observations.get(i) {
+      Some(obs) => {
+        if !allowed(&sources, &obs.source) || !visible(&obs.log_id) || !visible(&obs.reference) {
+          return Verdict.InvalidEvidence;
+        }
+        if obs.source != item.source {
+          independent = true;
+        }
+        if obs.source == item.source && obs.reference == item.evidence {
+          if first_log == "" {
+            first_log = obs.log_id.clone();
+          } else {
+            repeated = repeated || first_log != obs.log_id;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if independent || repeated {
+    return Verdict.Passed;
+  }
+  return Verdict.Insufficient;
+}
+
+fn gate_b(item: &Indicator, sources: &Sources, evidence: &Option<Evidence>) -> Verdict
+  intent "高確度の候補を候補に紐づく検証結果で判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if item.confidence != "high" && item.action != "block" {
+    return Verdict.Passed;
+  }
+  match evidence {
+    Some(report) => {
+      if report.indicator_id != item.id || report.kind != item.kind || report.value != item.value {
+        return Verdict.InvalidEvidence;
+      }
+      if item.kind == "url_pattern" || item.kind == "tls_fingerprint" {
+        return pattern_verdict(&report.cases);
+      }
+      return observation_verdict(&item, &sources, &report.observations);
+    }
+    None => {
+      return Verdict.Insufficient;
+    }
+  }
+}
+
+fn candidate(verifier: &Verifier, id: &String) -> Option<Indicator>
+  intent "関門 A を通過した元の候補を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < verifier.candidates.indicators.len() {
+    match verifier.candidates.indicators.get(i) {
+      Some(item) => {
+        if item.id == id.clone() {
+          return Some(item.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn verified_indicator(verifier: &Verifier, id: &String) -> Option<Indicator>
+  intent "検証結果を反映した指標を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  let entry = latest(&verifier, &id)?;
+  if entry.status != "verified" && entry.status != "distributed" {
+    return None;
+  }
+  let mut item = candidate(&verifier, &id)?;
+  // 配布後も格下げを維持するため、検証判定を履歴から取得する。
+  let mut i = verifier.audit.len();
+  while i > 0 {
+    i = i - 1;
+    match verifier.audit.get(i) {
+      Some(event) => {
+        if event.id == id.clone() && event.status == "verified" {
+          match event.reason {
+            AuditReason.Downgraded => {
+              item.confidence = "low";
+              item.action = "observe";
+            }
+            _ => {}
+          }
+          item.status = entry.status.clone();
+          return Some(item);
+        }
+      }
+      None => {}
+    }
+  }
+  return None;
+}
+
+pub fn verify(verifier: &mut Verifier, id: &String, evidence: &Option<Evidence>, actor: &String, at: &Utc) -> Option<String>
+  intent "候補に関門 B を適用し判定を追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let entry = latest(&verifier, &id)?;
+  if entry.status != "candidate" || utc_before(&at, &entry.at) {
+    return None;
+  }
+  let item = candidate(&verifier, &id)?;
+  if utc_before(&at, &item.created) {
+    return None;
+  }
+  if !utc_before(&at, &item.expires) {
+    return Some(append_audit(&mut verifier, &id, &actor, &at, "expired", AuditReason.Expired));
+  }
+  let verdict = gate_b(&item, &verifier.sources, &evidence);
+  let (status, reason) = match verdict {
+    Verdict.Passed => ("verified", AuditReason.Verified),
+    Verdict.Insufficient => ("verified", AuditReason.Downgraded),
+    Verdict.InvalidEvidence => ("rejected", AuditReason.InvalidEvidence),
+    Verdict.FalsePositive => ("rejected", AuditReason.FalsePositive),
+  };
+  return Some(append_audit(&mut verifier, &id, &actor, &at, status, reason));
+}
+
+pub fn mark_distributed(verifier: &mut Verifier, id: &String, actor: &String, lower: &Utc, upper: &Utc) -> Bool
+  intent "UTC 誤差区間全体が期限内の検証済み指標を配布済みにする"
+  requires none
+  ensures none
+  effects none
+{
+  match latest(&verifier, &id) {
+    Some(entry) => {
+      if entry.status == "verified" && !utc_before(&lower, &entry.at) && current(&verifier.candidates, &id, &lower, &upper) {
+        let status = append_audit(&mut verifier, &id, &actor, &upper, "distributed", AuditReason.Distributed);
+        return status == "distributed";
+      }
+    }
+    None => {}
+  }
+  return false;
+}
+
+pub fn expire(verifier: &mut Verifier, id: &String, actor: &String, lower: &Utc) -> Bool
+  intent "誤差区間の下端でも期限切れの有効な状態を終了する"
+  requires none
+  ensures none
+  effects none
+{
+  match latest(&verifier, &id) {
+    Some(entry) => {
+      if entry.status == "candidate" || entry.status == "verified" || entry.status == "distributed" {
+        match candidate(&verifier, &id) {
+          Some(item) => {
+            if !utc_before(&lower, &item.expires) {
+              let status = append_audit(&mut verifier, &id, &actor, &lower, "expired", AuditReason.Expired);
+              return status == "expired";
+            }
+          }
+          None => {}
+        }
+      }
+    }
+    None => {}
+  }
+  return false;
+}
+
+pub fn revoke_verified(verifier: &mut Verifier, event: &Revocation, actor: &String) -> Bool
+  intent "未着の指標も含め直ちに失効を記録し再登録による復活を防ぐ"
+  requires none
+  ensures none
+  effects none
+{
+  if revoke(&mut verifier.candidates, &event) {
+    let status = append_audit(&mut verifier, &event.id, &actor, &event.revoked_at, "revoked", AuditReason.Revoked);
+    return status == "revoked";
+  }
+  return false;
+}

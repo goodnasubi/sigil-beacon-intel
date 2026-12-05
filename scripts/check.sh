@@ -30,7 +30,6 @@ files=(beacon/*.sigil beacontest/*.sigil)
 "$sigil" fmt --check "${files[@]}"
 "$sigil" check --root . "${files[@]}"
 
-test_module=beacontest/coretest.sigil
 expect_zero() {
   local name=$1 output
   shift
@@ -41,6 +40,12 @@ expect_zero() {
   echo "$name: 成功"
 }
 
-expect_zero 評価器 "$sigil" run --root . "$test_module" run
-"$sigil" build --root . "$test_module" run -o "$tmp/coretest"
-expect_zero ネイティブ "$tmp/coretest"
+if [[ $# == 0 ]]; then
+  set -- coretest verifiertest
+fi
+for name in "$@"; do
+  test_module="beacontest/$name.sigil"
+  expect_zero "$name 評価器" "$sigil" run --root . "$test_module" run
+  "$sigil" build --root . "$test_module" run -o "$tmp/$name"
+  expect_zero "$name ネイティブ" "$tmp/$name"
+done

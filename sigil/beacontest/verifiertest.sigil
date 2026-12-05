@@ -1,0 +1,155 @@
+module beacontest.verifiertest
+  targets server
+  trust none
+
+use beacon.core.AuditReason;
+use beacon.core.admit;
+use beacon.core.audit_entry;
+use beacon.core.evidence_report;
+use beacon.core.expire;
+use beacon.core.mark_distributed;
+use beacon.core.new_verifier;
+use beacon.core.observation;
+use beacon.core.parse_revocation;
+use beacon.core.parse_safelist;
+use beacon.core.parse_sources;
+use beacon.core.pattern_case;
+use beacon.core.revoke_verified;
+use beacon.core.verified_indicator;
+use beacon.core.verify;
+use beacon.utc.parse_utc;
+
+fn sample(id: &String, kind: &String, value: &String, action: &String, status: &String) -> Bytes
+  intent "検証役に提出する高確度の試験指標を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let part0 = "{\"schema_version\":\"v1\",\"indicator_id\":\"".as_bytes();
+  let part1 = part0.concat(&id.as_bytes()).concat(&"\",\"kind\":\"".as_bytes());
+  let part2 = part1.concat(&kind.as_bytes()).concat(&"\",\"value\":\"".as_bytes());
+  let part3 = part2.concat(&value.as_bytes()).concat(&"\",\"source_component\":\"sigix\",\"observed_at\":\"2026-12-05T00:00:00Z\",\"created_at\":\"2026-12-05T00:00:00Z\",\"expires_at\":\"2026-12-05T01:00:00Z\",\"evidence_ref\":\"ref-1\",\"confidence\":\"high\",\"action_hint\":\"".as_bytes());
+  let part4 = part3.concat(&action.as_bytes()).concat(&"\",\"status\":\"".as_bytes());
+  let part5 = part4.concat(&status.as_bytes()).concat(&"\"}".as_bytes());
+  return part5;
+}
+
+fn cases() -> Result<Int, Int>
+  intent "型、裏付け、誤検知、失効と監査記録の境界を確認する"
+  requires none
+  ensures none
+  effects none
+{
+  let safelist = parse_safelist(&"{\"schema_version\":\"v1\",\"entries\":[{\"kind\":\"ip\",\"value\":\"192.0.2.50\"}]}".as_bytes()).map_err(|e| 1)?;
+  let sources = parse_sources(&"{\"schema_version\":\"v1\",\"sources\":[\"sigix\",\"sigil-aegis-waf\"]}".as_bytes()).map_err(|e| 2)?;
+  let now = parse_utc(&"2026-12-05T00:00:00Z").ok_or(3)?;
+  let deadline = parse_utc(&"2026-12-05T01:00:00Z").ok_or(4)?;
+  let actor = "local-verifier";
+  let mut verifier = new_verifier(safelist, sources);
+  let protected = sample(&"protected", &"ip", &"192.0.2.50", &"block", &"candidate");
+  let spoofed = sample(&"block", &"ip", &"198.51.100.2", &"block", &"verified");
+  if admit(&mut verifier, &protected, &actor, &now) != "rejected" || admit(&mut verifier, &spoofed, &actor, &now) != "rejected" {
+    return Err(10);
+  }
+  let block = sample(&"block", &"ip", &"198.51.100.2", &"block", &"candidate");
+  if admit(&mut verifier, &block, &actor, &now) != "candidate" || mark_distributed(&mut verifier, &"block", &actor, &now, &now) {
+    return Err(11);
+  }
+  // 同じ再現ログの再送は裏付けを増やさない。
+  let mut logs = List.new();
+  logs.push(observation("sigix", "ref-1", "one"));
+  logs.push(observation("sigix", "ref-1", "one"));
+  let evidence = Some(evidence_report("block", "ip", "198.51.100.2", logs, List.new()));
+  if verify(&mut verifier, &"block", &evidence, &actor, &now).unwrap_or("") != "verified" || mark_distributed(&mut verifier, &"block", &actor, &now, &deadline) {
+    return Err(12);
+  }
+  if !mark_distributed(&mut verifier, &"block", &actor, &now, &now) || mark_distributed(&mut verifier, &"block", &actor, &now, &now) {
+    return Err(13);
+  }
+  let distributed = verified_indicator(&verifier, &"block").ok_or(14)?;
+  if distributed.action != "observe" || distributed.confidence != "low" || distributed.status != "distributed" {
+    return Err(15);
+  }
+  let first = audit_entry(&verifier, 0).ok_or(16)?;
+  let downgrade = audit_entry(&verifier, 3).ok_or(17)?;
+  if first.status != "rejected" || downgrade.actor != actor || downgrade.id != "block" {
+    return Err(18);
+  }
+  match downgrade.reason {
+    AuditReason.Downgraded => {}
+    _ => {
+      return Err(19);
+    }
+  }
+  if admit(&mut verifier, &block, &actor, &now) != "distributed" || audit_entry(&verifier, 5).is_some() {
+    return Err(20);
+  }
+  if !expire(&mut verifier, &"block", &actor, &deadline) || verified_indicator(&verifier, &"block").is_some() {
+    return Err(21);
+  }
+  // high の observe も関門 B を通す。正常ケースの誤検知は拒否する。
+  let pattern = sample(&"pattern", &"url_pattern", &"/beacon-test", &"observe", &"candidate");
+  let _ = admit(&mut verifier, &pattern, &actor, &now);
+  let mut fixtures = List.new();
+  fixtures.push(pattern_case(true, true));
+  fixtures.push(pattern_case(false, true));
+  let replay = Some(evidence_report("pattern", "url_pattern", "/beacon-test", List.new(), fixtures));
+  if verify(&mut verifier, &"pattern", &replay, &actor, &now).unwrap_or("") != "rejected" || mark_distributed(&mut verifier, &"pattern", &actor, &now, &now) {
+    return Err(22);
+  }
+  let proven = sample(&"proven", &"host", &"peer.example", &"block", &"candidate");
+  let _ = admit(&mut verifier, &proven, &actor, &now);
+  let mut corroboration = List.new();
+  corroboration.push(observation("sigil-aegis-waf", "independent", "second"));
+  let report = Some(evidence_report("proven", "host", "peer.example", corroboration, List.new()));
+  let _ = verify(&mut verifier, &"proven", &report, &actor, &now);
+  let verified = verified_indicator(&verifier, &"proven").ok_or(23)?;
+  if verified.action != "block" {
+    return Err(24);
+  }
+  let revoked = parse_revocation(&"{\"indicator_id\":\"proven\",\"revoked_at\":\"2026-12-05T00:00:00Z\",\"reason\":\"test\"}".as_bytes()).map_err(|e| 25)?;
+  if !revoke_verified(&mut verifier, &revoked, &actor) || revoke_verified(&mut verifier, &revoked, &actor) || admit(&mut verifier, &proven, &actor, &now) != "revoked" || mark_distributed(&mut verifier, &"proven", &actor, &now, &now) {
+    return Err(26);
+  }
+  let wrong = sample(&"wrong", &"host", &"other.example", &"block", &"candidate");
+  let _ = admit(&mut verifier, &wrong, &actor, &now);
+  if verify(&mut verifier, &"wrong", &report, &actor, &now).unwrap_or("") != "rejected" {
+    return Err(27);
+  }
+  let fingerprint = sample(&"tls", &"tls_fingerprint", &"AB:CD", &"block", &"candidate");
+  let _ = admit(&mut verifier, &fingerprint, &actor, &now);
+  let mut matches = List.new();
+  matches.push(pattern_case(true, true));
+  matches.push(pattern_case(false, false));
+  let clean = Some(evidence_report("tls", "tls_fingerprint", "abcd", List.new(), matches));
+  let _ = verify(&mut verifier, &"tls", &clean, &actor, &now);
+  let tls = verified_indicator(&verifier, &"tls").ok_or(28)?;
+  if tls.action != "block" {
+    return Err(29);
+  }
+  let no_evidence = sample(&"no-evidence", &"url_pattern", &"/fixture", &"block", &"candidate");
+  let _ = admit(&mut verifier, &no_evidence, &actor, &now);
+  let _ = verify(&mut verifier, &"no-evidence", &None, &actor, &now);
+  let downgraded = verified_indicator(&verifier, &"no-evidence").ok_or(30)?;
+  if downgraded.action != "observe" {
+    return Err(31);
+  }
+  let pending = sample(&"pending", &"ip", &"198.51.100.5", &"block", &"candidate");
+  let _ = admit(&mut verifier, &pending, &actor, &now);
+  if verify(&mut verifier, &"pending", &None, &actor, &deadline).unwrap_or("") != "expired" {
+    return Err(32);
+  }
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "第 2 段の同じ否定例を評価器とネイティブで実行する"
+  requires none
+  ensures none
+  effects none
+{
+  return match cases() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}

@@ -20,3 +20,14 @@ Linux x86-64 と C コンパイラのある環境で、次のコマンドを実�
 ```bash
 SIGIL_SRC=/path/to/sigil scripts/check.sh
 ```
+
+## 第2段の検証役と監査記録
+
+`beacon.core` の `new_verifier` に保護表と出所許可表を渡します。`admit` は指標 JSON に関門 A を適用し、`candidate` だけを登録します。`verify` は関門 B の判定を記録し、通過または格下げされた指標を `verified_indicator` で取得できるようにします。
+
+- `high` と `block` の関門 B には、検証側が確認した根拠を渡します。隔離した検証で得たケースの期待値と検知結果を `pattern_case` で表し、正規化後の種別・値と指標 ID に結び付けます。パターン系では検知すべきケースと正常ケースの両方が必要です。動的指標には候補の出所とは別の許可済み部品による一致、または候補の出所と根拠参照に一致する異なる再現ログが二件以上必要です。
+- 裏付け不足は `low`・`observe` に格下げします。正常通信の誤検知や不正な根拠は `rejected` になります。
+- `mark_distributed` は検証済みで UTC 誤差区間全体が有効期間内の指標を `distributed` にします。`expire` は区間の下端が期限に達した指標を `expired` にし、`revoke_verified` は未着の ID も含めて `revoked` を記録します。
+- `audit_entry` はゼロ始まりの追記順に判定・状態・実行主体・UTC 時刻を返します。関門 A で拒否した入力は、候補の状態を変更せずに記録します。監査記録は検証役のメモリ内に保持します。
+
+第2段の試験だけを実行する場合は `scripts/check.sh verifiertest` を使用します。
