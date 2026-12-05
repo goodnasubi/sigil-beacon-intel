@@ -30,3 +30,9 @@ jobs:
         env:
           SIGIL_SRC: ${{ github.workspace }}/sigil-src
         run: scripts/check.sh
+      - name: Build Beacon CLI and test distribution
+        env:
+          SIGIL_SRC: ${{ github.workspace }}/sigil-src
+        run: |
+          scripts/build-beacon.sh "$RUNNER_TEMP/beacon"
+          python3 tests/distribution.py "$RUNNER_TEMP/beacon"

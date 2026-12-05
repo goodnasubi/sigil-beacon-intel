@@ -1,0 +1,189 @@
+module beacon.distribution
+  targets server
+  trust none
+
+use beacon.core.Evidence;
+use beacon.core.evidence_report;
+use beacon.core.observation;
+use beacon.core.pattern_case;
+use beacon.jsonutil.array_items;
+use beacon.jsonutil.child;
+use beacon.jsonutil.keys_exactly;
+use beacon.jsonutil.node_at;
+use beacon.jsonutil.object_fields;
+use beacon.jsonutil.str_field;
+use beacon.jsonutil.string_at;
+use herald_wire.valid_queue_name;
+
+pub fn strings(data: &Bytes) -> Option<List<String>>
+  intent "JSON 文字列配列を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let value = json.parse(&data).ok()?;
+  let nodes = value.nodes();
+  let items = array_items(&nodes, value.root())?;
+  let mut items_out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    items_out.push(string_at(&nodes, items.get(i).map(|n| n + 0).unwrap_or(-1))?);
+    i = i + 1;
+  }
+  return Some(items_out);
+}
+
+pub fn encode_strings(items: &List<String>) -> Result<Bytes, Int>
+  intent "ジャーナルの文字列配列を符号化する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut indexes = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    indexes.push(i);
+    nodes.push(JsonNode.Str(items.get(i).map(|s| s.clone()).unwrap_or("")));
+    i = i + 1;
+  }
+  nodes.push(JsonNode.Array(indexes));
+  return json.stringify(&JsonValue.new(nodes, i));
+}
+
+fn boolean(nodes: &List<JsonNode>, fields: &List<JsonField>, key: &String) -> Option<Bool>
+  intent "JSON の真偽値フィールドを読む"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&nodes, child(&fields, &key)?)? {
+    JsonNode.Bool(value) => Some(value),
+    _ => None,
+  };
+}
+
+pub fn evidence(data: &String) -> Option<Evidence>
+  intent "検証役へ渡す型付き根拠を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let value = json.parse(&data.as_bytes()).ok()?;
+  let nodes = value.nodes();
+  let fields = object_fields(&nodes, value.root())?;
+  if !keys_exactly(&fields, &"indicator_id,kind,value,observations,cases") {
+    return None;
+  }
+  let observations = array_items(&nodes, child(&fields, &"observations")?)?;
+  let cases = array_items(&nodes, child(&fields, &"cases")?)?;
+  let mut logs = List.new();
+  let mut checks = List.new();
+  let mut i = 0;
+  while i < observations.len() {
+    let log_fields = object_fields(&nodes, observations.get(i).map(|n| n + 0).unwrap_or(-1))?;
+    if !keys_exactly(&log_fields, &"source,reference,log_id") {
+      return None;
+    }
+    logs.push(observation(str_field(&nodes, &log_fields, &"source")?, str_field(&nodes, &log_fields, &"reference")?, str_field(&nodes, &log_fields, &"log_id")?));
+    i = i + 1;
+  }
+  i = 0;
+  while i < cases.len() {
+    let case_fields = object_fields(&nodes, cases.get(i).map(|n| n + 0).unwrap_or(-1))?;
+    if !keys_exactly(&case_fields, &"expected_match,matched") {
+      return None;
+    }
+    checks.push(pattern_case(boolean(&nodes, &case_fields, &"expected_match")?, boolean(&nodes, &case_fields, &"matched")?));
+    i = i + 1;
+  }
+  return Some(evidence_report(str_field(&nodes, &fields, &"indicator_id")?, str_field(&nodes, &fields, &"kind")?, str_field(&nodes, &fields, &"value")?, logs, checks));
+}
+
+pub fn queue_name(component: &String) -> String
+  intent "部品専用の herald キュー名を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return "beacon.indicators.v1.".as_bytes().concat(&component.as_bytes()).to_string_utf8().unwrap_or("");
+}
+
+pub fn valid_component(component: &String) -> Bool
+  intent "1 部品に対応する空でないキュー名の接尾辞か検査する"
+  requires none
+  ensures none
+  effects none
+{
+  return component.byte_len() > 0 && valid_queue_name(&queue_name(&component).as_bytes());
+}
+
+pub fn field(data: &String, name: &String) -> Option<String>
+  intent "指標または失効通知の文字列フィールドを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let value = json.parse(&data.as_bytes()).ok()?;
+  let nodes = value.nodes();
+  let fields = object_fields(&nodes, value.root())?;
+  return str_field(&nodes, &fields, &name);
+}
+
+pub fn envelope(data: &String, kind: &String, updates: &Option<(String, String, String)>) -> Option<String>
+  intent "検証済みの値とライフサイクル状態を含む v1 エンベロープを生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let value = json.parse(&data.as_bytes()).ok()?;
+  let mut nodes = value.nodes();
+  let fields = object_fields(&nodes, value.root())?;
+  let id = str_field(&nodes, &fields, &"indicator_id")?;
+  let mut payload = List.new();
+  let mut i = 0;
+  while i < fields.len() {
+    let entry = fields.get(i)?;
+    let name = entry.name();
+    let mut index = entry.index();
+    match updates {
+      Some((normalized, confidence, action)) => {
+        let replacement = match name {
+          "value" => Some(normalized.clone()),
+          "confidence" => Some(confidence.clone()),
+          "action_hint" => Some(action.clone()),
+          "status" => Some("distributed"),
+          _ => None,
+        };
+        match replacement {
+          Some(text) => {
+            index = nodes.len();
+            nodes.push(JsonNode.Str(text));
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    payload.push(JsonField.new(name, index));
+    i = i + 1;
+  }
+  let mut root = List.new();
+  root.push(JsonField.new("schema_version", nodes.len()));
+  nodes.push(JsonNode.Str("v1"));
+  root.push(JsonField.new("type", nodes.len()));
+  nodes.push(JsonNode.Str(kind.clone()));
+  root.push(JsonField.new("indicator_id", nodes.len()));
+  nodes.push(JsonNode.Str(id));
+  let status = match kind.clone() {
+    "indicator" => "distributed",
+    _ => "revoked",
+  };
+  root.push(JsonField.new("status", nodes.len()));
+  nodes.push(JsonNode.Str(status));
+  root.push(JsonField.new("payload", nodes.len()));
+  nodes.push(JsonNode.Object(payload));
+  let index = nodes.len();
+  nodes.push(JsonNode.Object(root));
+  return json.stringify(&JsonValue.new(nodes, index)).ok()?.to_string_utf8().ok();
+}

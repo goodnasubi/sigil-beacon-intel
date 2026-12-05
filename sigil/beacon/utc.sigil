@@ -172,3 +172,12 @@ pub fn ttl_within(created: &Utc, expires: &Utc, limit: Int) -> Bool
   let delta = expires.seconds - created.seconds;
   return utc_before(&created, &expires) && (delta < limit || (delta == limit && fraction_cmp(&expires.fraction, &created.fraction) <= 0));
 }
+
+pub fn seconds_later(at: &Utc, seconds: Int) -> Utc
+  intent "UTC 区間の上端を経過秒数だけ進める"
+  requires none
+  ensures none
+  effects none
+{
+  return Utc { seconds: at.seconds + seconds, fraction: at.fraction.clone() };
+}
