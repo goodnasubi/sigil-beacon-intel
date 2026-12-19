@@ -1,5 +1,12 @@
 # sigil-beacon-intel
 
+> **English summary** — A threat-intelligence sharing network that aggregates indicators of attack detected by each Sigil component and distributes them to all components, so defenses can close holes before being hit.
+>
+> Pure Sigil library core (safelist/source parsing, indicator merge/revoke, expiry checks). Run tests with `SIGIL_SRC=/path/to/sigil scripts/check.sh` on Linux x86-64.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 各部品が検知した攻撃の兆候や攻撃元の指標を集約し、全部品へ配布する脅威インテリジェンス共有網。どこかで見つけた脅威の兆候を全部品で共有し、やられる前に先回りして塞ぐ。
 
 ## ドキュメント
